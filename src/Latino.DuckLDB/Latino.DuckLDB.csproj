@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>duckldb</AssemblyName>
+    <RootNamespace>Latino.DuckLDB</RootNamespace>
+    <Version>1.0.0</Version>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <Deterministic>true</Deterministic>
+    <!-- CA2255: el plugin necesita [ModuleInitializer] para registrar el resolver de DuckDB.NET.* y duckdb.dll (SPEC §2) -->
+    <NoWarn>$(NoWarn);CA2255</NoWarn>
+    <LatinoCorePath Condition="'$(LatinoCorePath)' == ''">$(MSBuildThisFileDirectory)../../runtime/lib/Latino.Core.dll</LatinoCorePath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- NO usar DuckDB.NET.Data.Full: la nativa oficial duckdb.dll se distribuye aparte y se resuelve aislada -->
+    <PackageReference Include="DuckDB.NET.Data" Version="2.0.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="Latino.Core">
+      <HintPath>$(LatinoCorePath)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>
