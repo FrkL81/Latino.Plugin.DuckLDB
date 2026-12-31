@@ -1,0 +1,179 @@
+name: "CI — Latino.Plugin.DuckLDB"
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LATINO_VERSION: '1.0.81'
+  PROBAR_VERSION: '1.0.0'
+  DUCKDB_VERSION: '2.0.1'
+  # Digests SHA-256 reales de los assets de https://github.com/duckdb/duckdb/releases/tag/v2.0.1
+  # (obtenidos de la API de GitHub: assets[].digest = sha256:... y verificados localmente).
+  DUCKDB_WINDOWS_SHA256: 'd51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce'
+  DUCKDB_LINUX_SHA256: 'e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  build-and-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: "Descargar runtime oficial Latino.NET v1.0.81 (Windows, con verificación SHA-256)"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = "https://github.com/FrkL81/Latino.NET/releases/download/v${env:LATINO_VERSION}"
+          $zip = Join-Path $env:RUNNER_TEMP "latino-win-v${env:LATINO_VERSION}.zip"
+          $sums = Join-Path $env:RUNNER_TEMP "latino-SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$base/latino-win-v${env:LATINO_VERSION}.zip" -OutFile $zip -UseBasicParsing
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing
+          $linea = Select-String -Path $sums -Pattern "latino-win-v${env:LATINO_VERSION}.zip" | Select-Object -First 1
+          if (-not $linea) { throw "No se encontró el hash del ZIP de Windows en SHA256SUMS.txt" }
+          $esperado = ($linea.Line -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $esperado) { throw "SHA-256 no coincide para latino-win: $actual != $esperado" }
+          Write-Host "SHA-256 verificado: $actual"
+          New-Item -ItemType Directory -Force -Path runtime | Out-Null
+          Expand-Archive -Path $zip -DestinationPath runtime -Force
+          if (-not (Test-Path "runtime/lib/Latino.Core.dll")) { throw "Falta runtime/lib/Latino.Core.dll" }
+          if (-not (Test-Path "runtime/latino.exe")) { throw "Falta runtime/latino.exe" }
+
+      - name: "Descargar runtime oficial Latino.NET v1.0.81 (Linux, con verificación SHA-256)"
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/FrkL81/Latino.NET/releases/download/v${LATINO_VERSION}"
+          DL="$RUNNER_TEMP/latino-dl"
+          mkdir -p "$DL"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$DL/latino-linux-v${LATINO_VERSION}.zip" "$BASE/latino-linux-v${LATINO_VERSION}.zip"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$DL/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"
+          (cd "$DL" && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          mkdir -p runtime
+          unzip -q -o "$DL/latino-linux-v${LATINO_VERSION}.zip" -d runtime
+          chmod +x runtime/latino
+          test -f runtime/lib/Latino.Core.dll
+          test -x runtime/latino
+
+      - name: "Descargar probar.dll v1.0.0 (con verificación SHA-256)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/FrkL81/Latino.Plugin.Probar/releases/download/v${PROBAR_VERSION}"
+          mkdir -p runtime/lib
+          curl -fsSL --retry 3 --retry-delay 2 -o runtime/lib/probar.dll "$BASE/probar.dll"
+          curl -fsSL --retry 3 --retry-delay 2 -o runtime/lib/SHA256SUMS.txt "$BASE/SHA256SUMS.txt"
+          (cd runtime/lib && sha256sum -c --ignore-missing SHA256SUMS.txt)
+          rm -f runtime/lib/SHA256SUMS.txt
+          test -f runtime/lib/probar.dll
+
+      - name: "Descargar DuckDB nativo v2.0.1 para Windows (SHA-256 fijado)"
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p native/win-x64
+          TAR="native/win-x64/duckdb-shared-libs-windows-amd64.tar.gz"
+          URL="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-shared-libs-windows-amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$TAR" "$URL"
+          echo "${DUCKDB_WINDOWS_SHA256} *${TAR}" | sha256sum -c -
+          tar -xzf "$TAR" -C native/win-x64 duckdb.dll
+          rm -f "$TAR"
+          test -f native/win-x64/duckdb.dll
+          echo "OK: native/win-x64/duckdb.dll ($(sha256sum native/win-x64/duckdb.dll | cut -d' ' -f1))"
+
+      - name: "Descargar DuckDB nativo v2.0.1 para Linux (SHA-256 fijado)"
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p native/linux-x64
+          TAR="native/linux-x64/duckdb-shared-libs-linux-amd64.tar.gz"
+          URL="https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-shared-libs-linux-amd64.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$TAR" "$URL"
+          echo "${DUCKDB_LINUX_SHA256} *${TAR}" | sha256sum -c -
+          tar -xzf "$TAR" -C native/linux-x64 libduckdb.so
+          rm -f "$TAR"
+          test -f native/linux-x64/libduckdb.so
+          echo "OK: native/linux-x64/libduckdb.so ($(sha256sum native/linux-x64/libduckdb.so | cut -d' ' -f1))"
+
+      - name: Restore
+        shell: bash
+        run: |
+          dotnet restore Latino.DuckLDB.slnx -p:LatinoCorePath="${GITHUB_WORKSPACE}/runtime/lib/Latino.Core.dll"
+
+      - name: Build Release
+        shell: bash
+        run: |
+          dotnet build Latino.DuckLDB.slnx -c Release --no-restore -p:LatinoCorePath="${GITHUB_WORKSPACE}/runtime/lib/Latino.Core.dll"
+
+      - name: Test Release (xUnit)
+        shell: bash
+        run: |
+          dotnet test Latino.DuckLDB.slnx -c Release --no-build -p:LatinoCorePath="${GITHUB_WORKSPACE}/runtime/lib/Latino.Core.dll"
+
+      - name: "E2E real con probar_duckldb.lat (carpeta aislada, sin Latino.Core.dll)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          rid="${{ matrix.rid }}"
+          if [ "$rid" = "win-x64" ]; then native="duckdb.dll"; else native="libduckdb.so"; fi
+          out="src/Latino.DuckLDB/bin/Release/net10.0"
+          e2e="$RUNNER_TEMP/e2e-duckldb"
+          rm -rf "$e2e"
+          mkdir -p "$e2e"
+          cp "$out/duckldb.dll" "$out/DuckDB.NET.Data.dll" "$out/DuckDB.NET.Bindings.dll" \
+             "$out/Apache.Arrow.dll" "$out/Apache.Arrow.Scalars.dll" "$e2e/"
+          cp "native/$rid/$native" "$e2e/"
+          cp pruebas/probar_duckldb.lat "$e2e/"
+          test ! -f "$e2e/Latino.Core.dll"
+          test -f "$e2e/duckldb.dll"
+          test -f "$e2e/$native"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd "$e2e" && "$GITHUB_WORKSPACE/runtime/latino.exe" probar_duckldb.lat)
+          else
+            (cd "$e2e" && "$GITHUB_WORKSPACE/runtime/latino" probar_duckldb.lat)
+          fi
+          rm -rf "$e2e"
+
+      - name: "Empaquetado determinista con build_duckldb.cs"
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet run build_duckldb.cs -- --core-path "${GITHUB_WORKSPACE}/runtime/lib/Latino.Core.dll" --rid "${{ matrix.rid }}"
+          cat dist/final/SHA256SUMS.txt
+          (cd dist/final && sha256sum -c SHA256SUMS.txt)
+
+      - name: "Subir artefactos dist/ (duckldb-dist-${{ matrix.rid }})"
+        uses: actions/upload-artifact@v4
+        with:
+          name: "duckldb-dist-${{ matrix.rid }}"
+          path: dist/
+          retention-days: 3
+          if-no-files-found: error
