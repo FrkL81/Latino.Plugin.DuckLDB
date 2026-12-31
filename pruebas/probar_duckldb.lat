@@ -1,0 +1,662 @@
+﻿# Suite E2E real de Latino.DuckLDB (duckldb.dll v1.0.0) con probar.dll v1.0.0
+# Ejecutar con: .\runtime\latino.exe pruebas\probar_duckldb.lat  (desde la raíz del repo)
+# Requisito: duckldb.dll, DuckDB.NET.Data.dll, DuckDB.NET.Bindings.dll, Apache.Arrow.dll,
+# Apache.Arrow.Scalars.dll y la nativa duckdb.dll copiados en esta carpeta (pruebas\), SIN Latino.Core.dll,
+# para comprobar que DependencyResolver resuelve las DLLs administradas y la nativa desde la carpeta del plugin.
+incluir("duckldb")
+incluir("probar")
+
+probar.suite("duckldb", funcion()
+    # ------------------------------------------------------------------
+    # Carga del módulo, resolución aislada de dependencias y contrato de API
+    # ------------------------------------------------------------------
+    probar.caso("resolucion_aislada_y_contrato", funcion()
+        probar.afirmar(archivo.existe("duckldb.dll"), "duckldb.dll debe estar en la carpeta del script")
+        probar.afirmar(archivo.existe("DuckDB.NET.Data.dll"), "DuckDB.NET.Data.dll debe estar en la carpeta del script")
+        probar.afirmar(archivo.existe("DuckDB.NET.Bindings.dll"), "DuckDB.NET.Bindings.dll debe estar en la carpeta del script")
+        probar.afirmar(archivo.existe("Apache.Arrow.dll"), "Apache.Arrow.dll debe estar en la carpeta del script")
+        probar.afirmar(archivo.existe("Apache.Arrow.Scalars.dll"), "Apache.Arrow.Scalars.dll debe estar en la carpeta del script")
+        probar.afirmar(archivo.existe("duckdb.dll"), "la nativa duckdb.dll debe estar en la carpeta del script")
+        probar.negar(archivo.existe("Latino.Core.dll"), "Latino.Core.dll NO debe copiarse junto al script")
+
+        probar.tipo(duckldb, "diccionario")
+        probar.igual(dic.longitud(duckldb), 29)
+        probar.igual(duckldb.version(), "2.0.1")
+
+        c = duckldb.creditos()
+        probar.igual(c["plugin"], "duckldb")
+        probar.igual(c["version"], "1.0.0")
+        probar.igual(c["motor"], "DuckDB")
+        probar.igual(c["versionMotor"], "2.0.1")
+        probar.igual(c["licencia"], "MIT")
+        probar.igual(c["binding"], "DuckDB.NET.Data 2.0.1")
+        probar.igual(lista.longitud(c["componentes"]), 5)
+        probar.contiene(c["notaNativa"], "Visual C++")
+    fin)
+
+    # ------------------------------------------------------------------
+    # Conexión en memoria, metadatos y cierre
+    # ------------------------------------------------------------------
+    probar.caso("conexion_memoria_info_y_cierre", funcion()
+        db = duckldb.conectar()
+        probar.tipo(db, "cadena")
+        info = duckldb.info(db)
+        probar.tipo(info, "diccionario")
+        probar.igual(info["ruta"], ":memory:")
+        probar.igual(info["esMemoria"], cierto)
+        probar.igual(info["soloLectura"], falso)
+        probar.igual(info["permitirDescargas"], falso)
+        probar.nulo(info["carpetasPermitidas"])
+        probar.igual(info["zonaHoraria"], "UTC")
+        probar.nulo(info["compatibilidad"])
+        probar.igual(info["versionMotor"], "2.0.1")
+        probar.igual(info["enTransaccion"], falso)
+
+        probar.igual(duckldb.cerrar(db), cierto)
+        probar.igual(duckldb.cerrar(db), falso)
+        probar.error(funcion() duckldb.info(db) fin, "Conexión inválida o ya cerrada")
+        probar.error(funcion() duckldb.consultar(db, "SELECT 1") fin, "Conexión inválida o ya cerrada")
+    fin)
+
+    # ------------------------------------------------------------------
+    # Archivo físico: persistencia, doble apertura, solo lectura y liberación
+    # ------------------------------------------------------------------
+    probar.caso("archivo_fisico_persistencia_solo_lectura_y_liberacion", funcion()
+        dir = probar.carpetaTemporal()
+        ruta = dir .. "/e2e_persistencia.duckdb"
+        db = duckldb.conectar(ruta)
+        probar.igual(duckldb.info(db)["esMemoria"], falso)
+        duckldb.ejecutar(db, "CREATE TABLE t (id INTEGER, nombre VARCHAR)")
+        duckldb.ejecutar(db, "INSERT INTO t VALUES (1, 'Ana')")
+        probar.igual(duckldb.checkpoint(db), cierto)
+        probar.igual(duckldb.cerrar(db), cierto)
+        probar.afirmar(archivo.existe(ruta), "el archivo .duckdb debe existir en disco")
+
+        db2 = duckldb.conectar(ruta)
+        probar.igual(duckldb.valor(db2, "SELECT count(*) FROM t"), 1)
+        probar.igual(duckldb.valor(db2, "SELECT nombre FROM t"), "Ana")
+        probar.error(funcion() duckldb.conectar(ruta) fin, "ya tiene una conexión abierta")
+        probar.igual(duckldb.cerrar(db2), cierto)
+
+        ro = duckldb.conectar(ruta, {"soloLectura": cierto})
+        probar.igual(duckldb.info(ro)["soloLectura"], cierto)
+        probar.igual(duckldb.valor(ro, "SELECT nombre FROM t"), "Ana")
+        probar.error(funcion() duckldb.ejecutar(ro, "INSERT INTO t VALUES (2, 'Luis')") fin, "solo lectura")
+        probar.error(funcion() duckldb.insertar(ro, "t", {"id": 3, "nombre": "Zoe"}) fin, "solo lectura")
+        probar.igual(duckldb.cerrar(ro), cierto)
+
+        # cerrar libera el archivo de inmediato (sin bloqueo en Windows)
+        archivo.eliminar(ruta)
+        probar.negar(archivo.existe(ruta))
+        probar.error(funcion() duckldb.conectar(dir .. "/no_existe.duckdb", {"soloLectura": cierto}) fin, "no existe")
+    fin)
+
+    # ------------------------------------------------------------------
+    # Consulta: ejecutar, consultar, consultarUno, valor, columnas, describir, resumir, explicar
+    # ------------------------------------------------------------------
+    probar.caso("consulta_completa_y_tipos", funcion()
+        db = duckldb.conectar(":memory:")
+        r = duckldb.ejecutar(db, "CREATE TABLE personas (id BIGINT, nombre VARCHAR, activo BOOLEAN, monto DOUBLE, fecha DATE)")
+        probar.tipo(r, "diccionario")
+        probar.igual(r["tipo"], "CREATE")
+
+        r2 = duckldb.ejecutar(db, "INSERT INTO personas VALUES (?, ?, ?, ?, ?)", [1, "Ana Ñandú", cierto, 10.5, "2024-01-15"])
+        probar.igual(r2["tipo"], "INSERT")
+        probar.igual(r2["filasAfectadas"], 1)
+
+        r3 = duckldb.ejecutar(db, "INSERT INTO personas VALUES ($id, $nombre, $activo, $monto, $fecha)",
+            {"id": 2, "nombre": "José Pérez", "activo": falso, "monto": 20, "fecha": "2024-02-29"})
+        probar.igual(r3["filasAfectadas"], 1)
+        duckldb.ejecutar(db, "INSERT INTO personas VALUES (3, NULL, NULL, NULL, NULL)")
+
+        filas = duckldb.consultar(db, "SELECT * FROM personas ORDER BY id")
+        probar.igual(lista.longitud(filas), 3)
+        probar.tipo(filas[0], "diccionario")
+        probar.igual(filas[0]["id"], 1)
+        probar.igual(filas[0]["nombre"], "Ana Ñandú")
+        probar.igual(filas[0]["activo"], cierto)
+        probar.igual(filas[0]["monto"], 10.5)
+        probar.igual(filas[0]["fecha"], "2024-01-15")
+        probar.igual(filas[1]["nombre"], "José Pérez")
+        probar.nulo(filas[2]["nombre"])
+        probar.nulo(filas[2]["activo"])
+
+        # consultarUno
+        uno = duckldb.consultarUno(db, "SELECT * FROM personas WHERE id = ?", [2])
+        probar.igual(uno["nombre"], "José Pérez")
+        probar.nulo(duckldb.consultarUno(db, "SELECT * FROM personas WHERE id = 99"))
+
+        # valor
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM personas"), 3)
+        probar.igual(duckldb.valor(db, "SELECT nombre FROM personas WHERE id = 1"), "Ana Ñandú")
+        probar.nulo(duckldb.valor(db, "SELECT 1 WHERE false"))
+        probar.nulo(duckldb.valor(db, "SELECT NULL"))
+        probar.nulo(duckldb.valor(db, "SELECT nombre FROM personas WHERE id = 99"))
+
+        # consultarColumnas
+        cols = duckldb.consultarColumnas(db, "SELECT id, nombre FROM personas ORDER BY id")
+        probar.tipo(cols, "diccionario")
+        probar.igual(cols["id"], [1, 2, 3])
+        probar.igual(cols["nombre"][0], "Ana Ñandú")
+        probar.nulo(cols["nombre"][2])
+
+        # describir
+        desc = duckldb.describir(db, "SELECT * FROM personas")
+        probar.igual(lista.longitud(desc), 5)
+        probar.igual(desc[0]["nombre"], "id")
+        probar.igual(desc[0]["tipo"], "BIGINT")
+        probar.igual(desc[1]["nombre"], "nombre")
+        probar.igual(desc[1]["tipo"], "VARCHAR")
+
+        # resumir
+        res = duckldb.resumir(db, "SELECT * FROM personas")
+        probar.igual(lista.longitud(res), 5)
+        probar.igual(res[0]["column_name"], "id")
+
+        # explicar
+        plan = duckldb.explicar(db, "SELECT * FROM personas WHERE id = 1")
+        probar.tipo(plan, "diccionario")
+        probar.noNulo(plan["logico"])
+        probar.noNulo(plan["fisico"])
+        probar.contiene(plan["fisico"], "personas")
+
+        # tipos especiales
+        probar.igual(duckldb.valor(db, "SELECT TIMESTAMP '2024-03-15 10:30:00'"), "2024-03-15T10:30:00")
+        probar.igual(duckldb.valor(db, "SELECT TIME '10:30:00'"), "10:30:00")
+        probar.igual(duckldb.valor(db, "SELECT DATE '2024-03-15'"), "2024-03-15")
+        iv = duckldb.valor(db, "SELECT INTERVAL '1 year 2 months 3 days 4 hours'")
+        probar.tipo(iv, "diccionario")
+        probar.igual(iv["meses"], 14)
+        probar.igual(iv["dias"], 3)
+        probar.igual(iv["microsegundos"], 14400000000)
+        probar.igual(duckldb.valor(db, "SELECT 9007199254740993::BIGINT"), "9007199254740993")
+        probar.igual(duckldb.valor(db, "SELECT 9007199254740992::BIGINT"), 9007199254740992)
+        probar.igual(duckldb.valor(db, "SELECT CAST('12345678901234567890.12' AS DECIMAL(22,2))"), "12345678901234567890.12")
+        probar.igual(duckldb.valor(db, "SELECT CAST('123.45' AS DECIMAL(10,2))"), 123.45)
+        probar.igual(duckldb.valor(db, "SELECT encode('hola')"), "aG9sYQ==")
+        probar.igual(duckldb.valor(db, "SELECT [1, 2, 3]"), [1, 2, 3])
+        st = duckldb.valor(db, "SELECT {'x': 1, 'y': 'dos'}")
+        probar.tipo(st, "diccionario")
+        probar.igual(st["x"], 1)
+        probar.igual(st["y"], "dos")
+        mp = duckldb.valor(db, "SELECT MAP {'a': 1, 'b': 2}")
+        probar.tipo(mp, "diccionario")
+        probar.igual(mp["b"], 2)
+
+        # columnas duplicadas se renombran
+        dup = duckldb.consultarUno(db, "SELECT 1 AS a, 2 AS a")
+        probar.igual(dup["a"], 1)
+        probar.igual(dup["a_1"], 2)
+
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # recorrer (fila y lote, parada temprana) y transaccion (commit/rollback/anidación)
+    # ------------------------------------------------------------------
+    probar.caso("recorrer_y_transaccion", funcion()
+        db = duckldb.conectar(":memory:")
+        duckldb.ejecutar(db, "CREATE TABLE n (i INTEGER)")
+
+        recogidos = []
+        probar.igual(duckldb.recorrer(db, "SELECT range AS i FROM range(5) ORDER BY 1", funcion(fila, indice)
+            probar.igual(indice, lista.longitud(recogidos))
+            lista.agregar(recogidos, fila["i"])
+        fin), 5)
+        probar.igual(recogidos, [0, 1, 2, 3, 4])
+        desde (i = 0; i < lista.longitud(recogidos); i++)
+            duckldb.insertar(db, "n", {"i": recogidos[i]})
+        fin
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM n"), 5)
+
+        # mientras se transmite el resultado, la misma conexión no acepta otras sentencias
+        probar.error(funcion() duckldb.recorrer(db, "SELECT range AS i FROM range(5)", funcion(fila, indice)
+            ret duckldb.valor(db, "SELECT 1") == 1
+        fin) fin, "resultado en flujo")
+
+        # parada temprana al retornar falso
+        vistos = []
+        procesadas = duckldb.recorrer(db, "SELECT range AS i FROM range(100) ORDER BY 1", funcion(fila, indice)
+            lista.agregar(vistos, fila["i"])
+            ret indice < 2
+        fin)
+        probar.igual(procesadas, 3)
+        probar.igual(vistos, [0, 1, 2])
+
+        # lote > 1 (incluye lote final parcial)
+        lotes = []
+        procesadas2 = duckldb.recorrer(db, "SELECT range AS i FROM range(5) ORDER BY 1", funcion(filas, indiceLote)
+            lista.agregar(lotes, lista.longitud(filas))
+        fin, nulo, {"lote": 2})
+        probar.igual(procesadas2, 5)
+        probar.igual(lotes, [2, 2, 1])
+
+        # maxFilas en recorrer: error si se supera
+        probar.error(funcion() duckldb.recorrer(db, "SELECT range AS i FROM range(10)", funcion(f, i) ret cierto fin, nulo, {"maxFilas": 3}) fin, "maxFilas")
+
+        # transaccion con commit
+        res = duckldb.transaccion(db, funcion(idDb)
+            probar.igual(idDb, db)
+            probar.igual(duckldb.info(idDb)["enTransaccion"], cierto)
+            duckldb.insertar(idDb, "n", {"i": 100})
+            duckldb.insertar(idDb, "n", {"i": 101})
+            ret "commit-ok"
+        fin)
+        probar.igual(res, "commit-ok")
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM n"), 7)
+        probar.igual(duckldb.info(db)["enTransaccion"], falso)
+
+        # transaccion con rollback
+        intentar
+            duckldb.transaccion(db, funcion(idDb)
+                duckldb.insertar(idDb, "n", {"i": 999})
+                lanzar("fallo controlado")
+            fin)
+            probar.afirmar(falso, "la transacción debió fallar")
+        atrapar (e)
+            probar.contiene(acadena(e), "fallo controlado")
+        fin
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM n WHERE i = 999"), 0)
+        probar.igual(duckldb.info(db)["enTransaccion"], falso)
+
+        # anidación rechazada
+        probar.error(funcion() duckldb.transaccion(db, funcion(idDb)
+            duckldb.transaccion(idDb, funcion(id2) ret 1 fin)
+        fin) fin, "transacciones anidadas")
+
+        # checkpoint dentro de transacción rechazado
+        probar.error(funcion() duckldb.transaccion(db, funcion(idDb)
+            duckldb.checkpoint(idDb)
+        fin) fin, "checkpoint")
+
+        # tras el rollback la conexión sigue usable
+        probar.igual(duckldb.valor(db, "SELECT 1 + 1"), 2)
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Datos: crearTabla, insertar, insertarVarios, tablas, columnas, existeTabla
+    # ------------------------------------------------------------------
+    probar.caso("datos_tablas_e_insercion_masiva", funcion()
+        db = duckldb.conectar(":memory:")
+
+        # crearTabla con inferencia de tipos
+        filas = [
+            {"id": 1, "nombre": "Ana", "activo": cierto, "monto": 10.5, "etiquetas": ["a", "b"], "meta": {"x": 1}},
+            {"id": 2, "nombre": "Luis", "activo": falso, "monto": 20, "etiquetas": [], "meta": {"x": 2, "y": "z"}, "nota": "sólo fila 2"}
+        ]
+        probar.igual(duckldb.crearTabla(db, "personas", filas), 2)
+        probar.igual(duckldb.existeTabla(db, "personas"), cierto)
+        probar.igual(duckldb.existeTabla(db, "no_existe"), falso)
+        probar.igual(duckldb.tablas(db), ["personas"])
+
+        cols = duckldb.columnas(db, "personas")
+        nombres = []
+        tipos = []
+        desde (i = 0; i < lista.longitud(cols); i++)
+            lista.agregar(nombres, cols[i]["nombre"])
+            lista.agregar(tipos, cols[i]["nombre"] .. ":" .. cols[i]["tipo"])
+        fin
+        probar.contiene(nombres, "id")
+        probar.contiene(nombres, "nota")
+        probar.contiene(tipos, "id:BIGINT")
+        probar.contiene(tipos, "nombre:VARCHAR")
+        probar.contiene(tipos, "activo:BOOLEAN")
+        probar.contiene(tipos, "monto:DOUBLE")
+        probar.contiene(tipos, "etiquetas:VARCHAR[]")
+        probar.contiene(tipos, "nota:VARCHAR")
+
+        f1 = duckldb.consultarUno(db, "SELECT * FROM personas WHERE id = 1")
+        probar.igual(f1["nombre"], "Ana")
+        probar.igual(f1["activo"], cierto)
+        probar.igual(f1["monto"], 10.5)
+        probar.igual(f1["etiquetas"], ["a", "b"])
+        probar.igual(f1["meta"]["x"], 1)
+        probar.nulo(f1["nota"])
+        f2 = duckldb.consultarUno(db, "SELECT * FROM personas WHERE id = 2")
+        probar.igual(f2["nota"], "sólo fila 2")
+        probar.igual(f2["meta"]["y"], "z")
+
+        # crearTabla con esquema explícito (tabla vacía)
+        probar.igual(duckldb.crearTabla(db, "vacia", [], {"id": "INTEGER", "nombre": "VARCHAR"}), 0)
+        probar.igual(duckldb.existeTabla(db, "vacia"), cierto)
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM vacia"), 0)
+        probar.error(funcion() duckldb.crearTabla(db, "personas", filas) fin, "Detalle:")
+
+        # insertar
+        probar.igual(duckldb.insertar(db, "vacia", {"id": 1, "nombre": "Uno"}), 1)
+        probar.igual(duckldb.insertar(db, "vacia", {"ID": 2, "NOMBRE": "Dos"}), 1)
+        probar.error(funcion() duckldb.insertar(db, "vacia", {"id": 3, "desconocida": "x"}) fin, "no existe en la tabla")
+        probar.error(funcion() duckldb.insertar(db, "vacia", {}) fin, "no puede estar vacía")
+        probar.error(funcion() duckldb.insertar(db, "fantasma", {"id": 1}) fin, "no existe")
+
+        # insertarVarios (Appender) con rollback si una fila falla
+        lote = []
+        desde (i = 0; i < 500; i++)
+            lista.agregar(lote, {"id": 100 + i, "nombre": "fila " .. acadena(i)})
+        fin
+        probar.igual(duckldb.insertarVarios(db, "vacia", lote), 500)
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM vacia"), 502)
+
+        intentar
+            duckldb.insertarVarios(db, "vacia", [{"id": 9001, "nombre": "ok"}, {"id": "no-numero", "nombre": "mala"}])
+            probar.afirmar(falso, "insertarVarios debió fallar en la fila 1")
+        atrapar (e)
+            probar.contiene(acadena(e), "se revirtió toda la carga")
+        fin
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM vacia WHERE id = 9001"), 0)
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM vacia"), 502)
+
+        # insertarVarios con columnas parciales y nulos
+        duckldb.ejecutar(db, "CREATE TABLE parcial (id INTEGER, nombre VARCHAR, nota VARCHAR)")
+        probar.igual(duckldb.insertarVarios(db, "parcial", [{"id": 1, "nombre": "A"}, {"id": 2, "nota": nulo, "nombre": "B"}]), 2)
+        probar.igual(duckldb.consultarColumnas(db, "SELECT id, nombre, nota FROM parcial ORDER BY id")["nombre"], ["A", "B"])
+        probar.nulo(duckldb.consultarUno(db, "SELECT nota FROM parcial WHERE id = 2")["nota"])
+
+        # nombres con caracteres especiales (identificadores entrecomillados)
+        duckldb.ejecutar(db, "CREATE TABLE \"mi tabla\" (\"col rara\" INTEGER)")
+        probar.igual(duckldb.insertar(db, "mi tabla", {"col rara": 7}), 1)
+        probar.igual(duckldb.valor(db, "SELECT \"col rara\" FROM \"mi tabla\""), 7)
+        probar.igual(duckldb.existeTabla(db, "mi tabla"), cierto)
+        probar.error(funcion() duckldb.columnas(db, "fantasma") fin, "no existe")
+
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Archivos: CSV (UTF-8, latin-1, ';', nulos), Parquet (infoParquet, particionado), JSON
+    # ------------------------------------------------------------------
+    probar.caso("archivos_csv_parquet_y_json", funcion()
+        db = duckldb.conectar(":memory:")
+        duckldb.ejecutar(db, "CREATE TABLE muestra (id BIGINT, nombre VARCHAR, monto DOUBLE, activo BOOLEAN, fecha DATE)")
+        duckldb.ejecutar(db, "INSERT INTO muestra VALUES (1, 'Ana Ñandú', 10.5, true, DATE '2024-01-15'), (2, 'José Pérez', NULL, false, DATE '2024-02-29'), (3, NULL, 30.25, NULL, NULL)")
+        consulta = "SELECT id, nombre, monto, activo, fecha FROM muestra ORDER BY id"
+        dir = probar.carpetaTemporal()
+
+        # --- CSV UTF-8 ---
+        csv = dir .. "/muestra.csv"
+        exp = duckldb.exportar(db, consulta, csv)
+        probar.igual(exp["formato"], "csv")
+        probar.igual(exp["filas"], 3)
+        probar.afirmar(archivo.existe(csv), "el CSV exportado debe existir")
+        probar.contiene(archivo.leer(csv), "Ana Ñandú")
+        filas = duckldb.leerCsv(db, csv)
+        probar.igual(lista.longitud(filas), 3)
+        probar.igual(filas[0]["id"], 1)
+        probar.igual(filas[0]["nombre"], "Ana Ñandú")
+        probar.igual(filas[0]["monto"], 10.5)
+        probar.igual(filas[0]["activo"], cierto)
+        probar.igual(filas[0]["fecha"], "2024-01-15")
+        probar.nulo(filas[1]["monto"])
+        probar.nulo(filas[2]["nombre"])
+        probar.nulo(filas[2]["activo"])
+
+        # no sobrescribe sin 'sobrescribir'
+        probar.error(funcion() duckldb.exportar(db, consulta, csv) fin, "ya existe")
+        probar.igual(duckldb.exportar(db, consulta, csv, {"sobrescribir": cierto})["filas"], 3)
+
+        # --- CSV latin-1 con ';' ---
+        csvL1 = dir .. "/latin1.csv"
+        resL1 = duckldb.exportar(db, consulta, csvL1, {"delimitador": ";", "codificacion": "latin-1"})
+        probar.igual(resL1["filas"], 3)
+        probar.afirmar(archivo.existe(csvL1), "el CSV latin-1 debe existir")
+        filasL1 = duckldb.leerCsv(db, csvL1, {"delimitador": ";", "codificacion": "latin-1"})
+        probar.igual(lista.longitud(filasL1), 3)
+        probar.igual(filasL1[0]["nombre"], "Ana Ñandú")
+        probar.igual(filasL1[1]["nombre"], "José Pérez")
+        # leerlo como UTF-8 debe fallar (demuestra que la codificación importa)
+        probar.error(funcion() duckldb.leerCsv(db, csvL1, {"delimitador": ";"}) fin, "Detalle:")
+
+        # CSV sin encabezado con columnas explícitas y nulos
+        csvSin = dir .. "/sin_encabezado.csv"
+        archivo.escribir(csvSin, "1;uno;NA\n2;dos;x\n")
+        filasSin = duckldb.leerCsv(db, csvSin, {"delimitador": ";", "encabezado": falso, "nulos": "NA",
+            "columnas": {"id": "BIGINT", "nombre": "VARCHAR", "nota": "VARCHAR"}})
+        probar.igual(lista.longitud(filasSin), 2)
+        probar.igual(filasSin[0]["id"], 1)
+        probar.igual(filasSin[0]["nombre"], "uno")
+        probar.nulo(filasSin[0]["nota"])
+        probar.igual(filasSin[1]["nota"], "x")
+
+        # --- Parquet ---
+        pq = dir .. "/muestra.parquet"
+        expPq = duckldb.exportar(db, consulta, pq)
+        probar.igual(expPq["formato"], "parquet")
+        probar.igual(expPq["filas"], 3)
+        probar.afirmar(archivo.existe(pq), "el Parquet exportado debe existir")
+        filasPq = duckldb.leerParquet(db, pq)
+        probar.igual(lista.longitud(filasPq), 3)
+        probar.igual(filasPq[0]["nombre"], "Ana Ñandú")
+        probar.igual(filasPq[1]["nombre"], "José Pérez")
+        probar.nulo(filasPq[1]["monto"])
+        probar.nulo(filasPq[2]["nombre"])
+
+        meta = duckldb.infoParquet(db, pq)
+        probar.tipo(meta, "diccionario")
+        probar.igual(meta["archivos"], 1)
+        probar.igual(meta["filas"], 3)
+        probar.igual(meta["gruposFila"], 1)
+        probar.noNulo(meta["creadoPor"])
+        probar.noNulo(meta["versionFormato"])
+        probar.igual(lista.longitud(meta["columnas"]), 5)
+        probar.igual(meta["columnas"][0]["nombre"], "id")
+        probar.igual(meta["columnas"][0]["tipoDuckDB"], "BIGINT")
+        probar.igual(lista.longitud(meta["detalle"]), 1)
+        probar.igual(meta["detalle"][0]["filas"], 3)
+
+        # Parquet particionado + sobrescribir carpeta con contenido
+        carpeta = dir .. "/particionado"
+        expPart = duckldb.exportar(db, consulta, carpeta, {"formato": "parquet", "particionarPor": ["activo"]})
+        probar.igual(expPart["filas"], 3)
+        probar.afirmar(archivo.existe(carpeta), "la carpeta particionada debe existir")
+        filasPart = duckldb.leerParquet(db, carpeta .. "/**/*.parquet")
+        probar.igual(lista.longitud(filasPart), 3)
+        probar.error(funcion() duckldb.exportar(db, consulta, carpeta, {"formato": "parquet", "particionarPor": ["activo"]}) fin, "sobrescribir")
+        probar.igual(duckldb.exportar(db, consulta, carpeta, {"formato": "parquet", "particionarPor": ["activo"], "sobrescribir": cierto})["filas"], 3)
+        probar.error(funcion() duckldb.exportar(db, consulta, dir .. "/x.csv", {"particionarPor": ["activo"]}) fin, "Parquet")
+
+        # --- JSON ---
+        js = dir .. "/muestra.json"
+        expJs = duckldb.exportar(db, consulta, js)
+        probar.igual(expJs["formato"], "json")
+        probar.igual(expJs["filas"], 3)
+        filasJs = duckldb.leerJson(db, js)
+        probar.igual(lista.longitud(filasJs), 3)
+        probar.igual(filasJs[0]["nombre"], "Ana Ñandú")
+        probar.nulo(filasJs[2]["nombre"])
+
+        nd = dir .. "/muestra.ndjson"
+        expNd = duckldb.exportar(db, consulta, nd)
+        probar.igual(expNd["formato"], "ndjson")
+        filasNd = duckldb.leerJson(db, nd, {"formatoJson": "ndjson"})
+        probar.igual(lista.longitud(filasNd), 3)
+        probar.igual(filasNd[1]["nombre"], "José Pérez")
+
+        # glob y lista de rutas
+        p1 = dir .. "/parte1.csv"
+        p2 = dir .. "/parte2.csv"
+        duckldb.exportar(db, consulta .. " LIMIT 2", p1)
+        duckldb.exportar(db, consulta .. " LIMIT 1 OFFSET 2", p2)
+        probar.igual(lista.longitud(duckldb.leerCsv(db, dir .. "/parte*.csv")), 3)
+        probar.igual(lista.longitud(duckldb.leerCsv(db, [p1, p2])), 3)
+        probar.error(funcion() duckldb.leerCsv(db, dir .. "/no_existe.csv") fin, "Detalle:")
+
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # importar y convertir (sin conexiones abiertas y de forma atómica)
+    # ------------------------------------------------------------------
+    probar.caso("importar_y_convertir", funcion()
+        dir = probar.carpetaTemporal()
+        csv = dir .. "/origen.csv"
+        archivo.escribir(csv, "id,nombre,monto\n1,Ana Ñandú,10.5\n2,José Pérez,\n3,,30.25\n")
+
+        db = duckldb.conectar(":memory:")
+        probar.igual(duckldb.importar(db, "importada", csv), 3)
+        probar.igual(duckldb.existeTabla(db, "importada"), cierto)
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM importada"), 3)
+        probar.igual(duckldb.valor(db, "SELECT nombre FROM importada WHERE id = 1"), "Ana Ñandú")
+        probar.error(funcion() duckldb.importar(db, "importada", csv) fin, "Detalle:")
+        probar.igual(duckldb.importar(db, "importada", csv, {"reemplazar": cierto}), 3)
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM importada"), 3)
+
+        pqImport = dir .. "/importada.parquet"
+        duckldb.exportar(db, "SELECT * FROM importada", pqImport)
+        probar.igual(duckldb.importar(db, "desde_parquet", pqImport), 3)
+        probar.igual(duckldb.valor(db, "SELECT nombre FROM desde_parquet WHERE id = 2"), "José Pérez")
+
+        jsImport = dir .. "/importada.json"
+        duckldb.exportar(db, "SELECT * FROM importada", jsImport)
+        probar.igual(duckldb.importar(db, "desde_json", jsImport), 3)
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM desde_json"), 3)
+        probar.igual(duckldb.cerrar(db), cierto)
+
+        # convertir CSV -> Parquet
+        pq = dir .. "/convertida.parquet"
+        c1 = duckldb.convertir(csv, pq)
+        probar.igual(c1["formatoOrigen"], "csv")
+        probar.igual(c1["formatoDestino"], "parquet")
+        probar.igual(c1["filas"], 3)
+        probar.afirmar(archivo.existe(pq), "el Parquet convertido debe existir")
+
+        # convertir Parquet -> JSON arreglo
+        js = dir .. "/convertida.json"
+        c2 = duckldb.convertir(pq, js)
+        probar.igual(c2["formatoDestino"], "json")
+        probar.igual(c2["filas"], 3)
+        probar.contiene(archivo.leer(js), "Ana Ñandú")
+
+        # convertir JSON -> NDJSON con sobrescritura y opciones de destino
+        nd = dir .. "/convertida.ndjson"
+        c3 = duckldb.convertir(js, nd)
+        probar.igual(c3["formatoDestino"], "ndjson")
+        probar.igual(c3["filas"], 3)
+        probar.error(funcion() duckldb.convertir(js, nd) fin, "ya existe")
+        probar.igual(duckldb.convertir(js, nd, {"sobrescribir": cierto})["filas"], 3)
+
+        # convertir con delimitador/codificación de destino (latin-1 + ';')
+        csvL1 = dir .. "/convertida_latin1.csv"
+        c4 = duckldb.convertir(pq, csvL1, {"delimitadorDestino": ";", "codificacionDestino": "latin-1"})
+        probar.igual(c4["formatoDestino"], "csv")
+        db2 = duckldb.conectar(":memory:")
+        filasL1 = duckldb.leerCsv(db2, csvL1, {"delimitador": ";", "codificacion": "latin-1"})
+        probar.igual(lista.longitud(filasL1), 3)
+        probar.igual(filasL1[0]["nombre"], "Ana Ñandú")
+        probar.igual(duckldb.cerrar(db2), cierto)
+
+        # convertir con carpetasPermitidas: bloquea rutas fuera y '..'
+        permitida = dir .. "/permitida"
+        archivo.crearCarpeta(permitida)
+        dentro = permitida .. "/ok.csv"
+        archivo.escribir(dentro, "a,b\n1,hola\n")
+        c5 = duckldb.convertir(dentro, permitida .. "/ok.parquet", {"carpetasPermitidas": [permitida]})
+        probar.igual(c5["filas"], 1)
+        probar.error(funcion() duckldb.convertir(dentro, dir .. "/fuera.parquet", {"carpetasPermitidas": [permitida]}) fin, "carpetasPermitidas")
+        probar.error(funcion() duckldb.convertir(permitida .. "/../origen.csv", permitida .. "/x.parquet", {"carpetasPermitidas": [permitida]}) fin, "'..'")
+        probar.negar(archivo.existe(dir .. "/fuera.parquet"))
+    fin)
+
+    # ------------------------------------------------------------------
+    # Seguridad: INSTALL/LOAD rechazados y carpetasPermitidas
+    # ------------------------------------------------------------------
+    probar.caso("seguridad_sentencias_y_carpetas", funcion()
+        dir = probar.carpetaTemporal()
+        permitida = dir .. "/permitida"
+        otra = dir .. "/otra"
+        archivo.crearCarpeta(permitida)
+        archivo.crearCarpeta(otra)
+        dentro = permitida .. "/dentro.csv"
+        fuera = otra .. "/fuera.csv"
+        archivo.escribir(dentro, "a,b\n1,hola\n")
+        archivo.escribir(fuera, "a,b\n2,chau\n")
+
+        db = duckldb.conectar(":memory:")
+        probar.error(funcion() duckldb.ejecutar(db, "INSTALL httpfs") fin, "INSTALL")
+        probar.error(funcion() duckldb.ejecutar(db, "LOAD httpfs") fin, "LOAD")
+        probar.error(funcion() duckldb.ejecutar(db, "UPDATE EXTENSIONS") fin, "UPDATE EXTENSIONS")
+        probar.error(funcion() duckldb.consultar(db, "SELECT * FROM read_csv('http://ejemplo.invalido/x.csv')") fin, "Detalle:")
+        probar.error(funcion() duckldb.ejecutar(db, "  -- comentario\n  INSTALL httpfs") fin, "INSTALL")
+        probar.error(funcion() duckldb.ejecutar(db, "SELECT 1; INSTALL httpfs") fin, "INSTALL")
+
+        dbP = duckldb.conectar(":memory:", {"carpetasPermitidas": [permitida]})
+        info = duckldb.info(dbP)
+        probar.igual(lista.longitud(info["carpetasPermitidas"]), 1)
+        probar.igual(info["permitirDescargas"], falso)
+        probar.igual(lista.longitud(duckldb.leerCsv(dbP, dentro)), 1)
+        probar.error(funcion() duckldb.leerCsv(dbP, fuera) fin, "carpetasPermitidas")
+        probar.error(funcion() duckldb.leerCsv(dbP, permitida .. "/../otra/fuera.csv") fin, "'..'")
+        probar.error(funcion() duckldb.ejecutar(dbP, "SET enable_external_access = true") fin, "Detalle:")
+        probar.error(funcion() duckldb.consultar(dbP, "SELECT * FROM read_csv('" .. fuera .. "')") fin, "Detalle:")
+        probar.igual(duckldb.leerCsv(dbP, permitida .. "/dentro.csv"), duckldb.leerCsv(dbP, dentro))
+        probar.igual(duckldb.cerrar(dbP), cierto)
+
+        # carpeta permitida inexistente
+        probar.error(funcion() duckldb.conectar(":memory:", {"carpetasPermitidas": [dir .. "/no_existe"]}) fin, "no existe")
+
+        # opciones de conexión válidas
+        db2 = duckldb.conectar(":memory:", {"limiteMemoriaMb": 256, "hilos": 2, "zonaHoraria": "America/Lima",
+            "carpetaTemporal": dir .. "/tmp_duck", "compatibilidad": "v1.5.0", "permitirDescargas": falso})
+        info2 = duckldb.info(db2)
+        probar.igual(info2["limiteMemoriaMb"], 256)
+        probar.igual(info2["hilos"], 2)
+        probar.igual(info2["zonaHoraria"], "America/Lima")
+        probar.igual(info2["compatibilidad"], "v1.5.0")
+        probar.afirmar(archivo.existe(dir .. "/tmp_duck"), "carpetaTemporal debe crearse")
+        probar.igual(duckldb.cerrar(db2), cierto)
+
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Límites: maxFilas y tiempoLimiteMs (la conexión sigue usable)
+    # ------------------------------------------------------------------
+    probar.caso("limites_maxFilas_y_tiempoLimiteMs", funcion()
+        db = duckldb.conectar(":memory:")
+        probar.igual(lista.longitud(duckldb.consultar(db, "SELECT range AS i FROM range(50)", nulo, {"maxFilas": 50})), 50)
+        probar.error(funcion() duckldb.consultar(db, "SELECT range AS i FROM range(50)", nulo, {"maxFilas": 49}) fin, "maxFilas")
+        probar.igual(lista.longitud(duckldb.consultar(db, "SELECT range AS i FROM range(150000)", nulo, {"maxFilas": 0})), 150000)
+        probar.error(funcion() duckldb.consultar(db, "SELECT range AS i FROM range(100001)") fin, "maxFilas")
+        probar.igual(lista.longitud(duckldb.consultar(db, "SELECT range AS i FROM range(100000)")), 100000)
+        probar.igual(lista.longitud(duckldb.consultarColumnas(db, "SELECT range AS i FROM range(10)")["i"]), 10)
+
+        # tiempoLimiteMs interrumpe una consulta pesada y deja la conexión usable
+        probar.error(funcion() duckldb.consultar(db, "SELECT count(*) FROM range(10000000000) t(i)", nulo, {"tiempoLimiteMs": 150}) fin, "tiempo límite")
+        probar.igual(duckldb.valor(db, "SELECT 42"), 42)
+        probar.igual(duckldb.valor(db, "SELECT count(*) FROM range(10)"), 10)
+        probar.igual(duckldb.consultarUno(db, "SELECT 'viva' AS estado")["estado"], "viva")
+
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Validación de aridad, tipos, opciones desconocidas y errores
+    # ------------------------------------------------------------------
+    probar.caso("validacion_de_errores", funcion()
+        db = duckldb.conectar(":memory:")
+        probar.error(funcion() duckldb.version("extra") fin, "exactamente 0")
+        probar.error(funcion() duckldb.creditos("extra") fin, "exactamente 0")
+        probar.error(funcion() duckldb.cerrar() fin, "acepta exactamente 1")
+        probar.error(funcion() duckldb.consultar(db) fin, "acepta entre 2 y 4")
+        probar.error(funcion() duckldb.consultar(123, "SELECT 1") fin, "cadena")
+        probar.error(funcion() duckldb.consultar(db, "") fin, "no puede estar vacío")
+        probar.error(funcion() duckldb.consultar(db, "SELECT 1", "no-es-params") fin, "params")
+        probar.error(funcion() duckldb.consultar(db, "SELECT 1", nulo, {"inventada": 1}) fin, "opción desconocida")
+        probar.error(funcion() duckldb.consultar(db, "SELECT 1", nulo, {"maxFilas": -1}) fin, "mayor o igual")
+        probar.error(funcion() duckldb.conectar(":memory:", {"desconocida": cierto}) fin, "opción desconocida")
+        probar.error(funcion() duckldb.conectar(":memory:", {"limiteMemoriaMb": 0}) fin, "limiteMemoriaMb")
+        probar.error(funcion() duckldb.conectar(":memory:", {"hilos": 0}) fin, "hilos")
+        probar.error(funcion() duckldb.conectar("") fin, "no puede estar vacía")
+        probar.error(funcion() duckldb.info("db-inexistente") fin, "Conexión inválida o ya cerrada")
+        probar.error(funcion() duckldb.consultar(db, "SELECT * FROM tabla_que_no_existe") fin, "Detalle:")
+        probar.error(funcion() duckldb.consultar(db, "SELECTT 1") fin, "Detalle:")
+        probar.error(funcion() duckldb.leerCsv(db, "") fin, "no puede estar vacío")
+        probar.error(funcion() duckldb.leerCsv(db, "x.csv", {"inventada": 1}) fin, "opción desconocida")
+        probar.error(funcion() duckldb.crearTabla(db, "x", "no-lista") fin, "lista")
+        probar.error(funcion() duckldb.insertar(db, "x", "no-dict") fin, "diccionario")
+        probar.error(funcion() duckldb.exportar(db, "SELECT 1", "x.csv", {"inventada": 1}) fin, "opción desconocida")
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+fin)
+
+resultado = probar.ejecutar({"detallado": cierto, "salir_si_falla": cierto})
