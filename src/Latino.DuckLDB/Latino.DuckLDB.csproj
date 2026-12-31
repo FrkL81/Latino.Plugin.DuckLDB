@@ -16,6 +16,12 @@
     <LatinoCorePath Condition="'$(LatinoCorePath)' == ''">$(MSBuildThisFileDirectory)../../runtime/lib/Latino.Core.dll</LatinoCorePath>
   </PropertyGroup>
 
+  <!-- El paquete oficial no distribuye símbolos de depuración (*.pdb) -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
   <ItemGroup>
     <!-- NO usar DuckDB.NET.Data.Full: la nativa oficial duckdb.dll se distribuye aparte y se resuelve aislada -->
     <PackageReference Include="DuckDB.NET.Data" Version="2.0.1" />

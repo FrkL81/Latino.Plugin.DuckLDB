@@ -709,21 +709,6 @@ public static partial class DuckLDBPlugin
         return columnas;
     }
 
-    private static LatinoDictionary BuscarColumna(LatinoDictionary fila, string columna, out LatinoObject? valor)
-    {
-        if (fila.Pairs.TryGetValue(new LatinoString(columna), out valor)) return fila;
-        foreach (var par in fila.Pairs)
-        {
-            if (par.Key is LatinoString s && string.Equals(s.Value, columna, StringComparison.OrdinalIgnoreCase))
-            {
-                valor = par.Value;
-                return fila;
-            }
-        }
-        valor = null;
-        return fila;
-    }
-
     [LatinoExtension("duckldb.insertar",
         Args = "db, tabla, fila",
         Help = "Inserta una fila (diccionario columna -> valor) en la tabla indicada, convirtiendo cada valor al tipo de la columna. Devuelve 1.",

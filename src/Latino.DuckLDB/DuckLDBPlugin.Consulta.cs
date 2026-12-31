@@ -79,8 +79,7 @@ public static partial class DuckLDBPlugin
                     throw new RuntimeError(null!,
                         $"duckldb.{fn}(): la sentencia INSTALL está prohibida por seguridad (permitirDescargas está desactivado por defecto).");
                 throw new RuntimeError(null!,
-                    $"duckldb.{fn}(): la sentencia LOAD está prohibida por seguridad. " +
-                    "Las extensiones solo podrán cargarse explícitamente con duckldb.cargarExtension() en el Hito 2.");
+                    $"duckldb.{fn}(): la sentencia LOAD está prohibida por seguridad. Usa duckldb.cargarExtension().");
             }
             if (tipo == NativeDuckDb.TipoSentenciaExtension)
                 throw new RuntimeError(null!,
@@ -99,8 +98,7 @@ public static partial class DuckLDBPlugin
                     $"duckldb.{fn}(): la sentencia INSTALL está prohibida por seguridad (permitirDescargas está desactivado por defecto).");
             if (string.Equals(palabra, "LOAD", StringComparison.OrdinalIgnoreCase))
                 throw new RuntimeError(null!,
-                    $"duckldb.{fn}(): la sentencia LOAD está prohibida por seguridad. " +
-                    "Las extensiones solo podrán cargarse explícitamente con duckldb.cargarExtension() en el Hito 2.");
+                    $"duckldb.{fn}(): la sentencia LOAD está prohibida por seguridad. Usa duckldb.cargarExtension().");
         }
 
         return tipos;

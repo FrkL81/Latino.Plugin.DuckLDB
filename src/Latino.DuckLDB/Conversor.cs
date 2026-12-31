@@ -14,7 +14,6 @@ namespace Latino.DuckLDB;
 /// </summary>
 internal static class Conversor
 {
-    private const double LimiteEnteroExacto = 9007199254740992d; // 2^53
     private static readonly Int128 LimiteInt128 = (Int128)9007199254740992m;
     private static readonly UInt128 LimiteUInt128 = (UInt128)9007199254740992m;
 

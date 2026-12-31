@@ -237,6 +237,8 @@ public static partial class DuckLDBPlugin
     {
         if (!_conexiones.TryGetValue(id, out var entry) || entry.Cerrada)
             throw new RuntimeError(null!, $"Conexión inválida o ya cerrada: '{id}'.");
+        if (string.Equals(_udfConexionId, id, StringComparison.Ordinal))
+            throw ErrorReentranciaUdf(id);
         return entry;
     }
 
@@ -249,6 +251,8 @@ public static partial class DuckLDBPlugin
     private static RuntimeError TraducirError(Exception ex, string? contexto = null, int tiempoLimiteMs = 0, bool interrumpido = false)
     {
         if (ex is RuntimeError re) return re;
+        if (ex is DuckDBException && ex.InnerException is ErrorFuncionRegistrada errorFuncion)
+            return new RuntimeError(null!, errorFuncion.Message);
         string detalle = (ex.Message ?? "").Trim();
         if (interrumpido || tiempoLimiteMs > 0 && (detalle.Contains("INTERRUPT", StringComparison.OrdinalIgnoreCase)
             || detalle.Contains("Interrupted", StringComparison.OrdinalIgnoreCase)
@@ -590,6 +594,8 @@ public static partial class DuckLDBPlugin
     {
         ValidarAridad("cerrar", args, 1, 1);
         string id = ExigirCadena("cerrar", "db", args[0]);
+        if (string.Equals(_udfConexionId, id, StringComparison.Ordinal))
+            throw ErrorReentranciaUdf(id);
 
         if (!_conexiones.TryRemove(id, out var entry))
             return new LatinoBoolean(false);
