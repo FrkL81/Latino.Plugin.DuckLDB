@@ -1,7 +1,7 @@
 ﻿# Suite E2E real de Latino.DuckLDB (duckldb.dll v1.0.0) con probar.dll v1.0.0
 # Ejecutar con: .\runtime\latino.exe pruebas\probar_duckldb.lat  (desde la raíz del repo)
 # Requisito: duckldb.dll, DuckDB.NET.Data.dll, DuckDB.NET.Bindings.dll, Apache.Arrow.dll,
-# Apache.Arrow.Scalars.dll y la nativa duckdb.dll copiados en esta carpeta (pruebas\), SIN Latino.Core.dll,
+# Apache.Arrow.Scalars.dll y la nativa oficial (duckdb.dll en Windows, libduckdb.so en Linux) copiados en esta carpeta (pruebas\), SIN Latino.Core.dll,
 # para comprobar que DependencyResolver resuelve las DLLs administradas y la nativa desde la carpeta del plugin.
 incluir("duckldb")
 incluir("probar")
@@ -16,7 +16,7 @@ probar.suite("duckldb", funcion()
         probar.afirmar(archivo.existe("DuckDB.NET.Bindings.dll"), "DuckDB.NET.Bindings.dll debe estar en la carpeta del script")
         probar.afirmar(archivo.existe("Apache.Arrow.dll"), "Apache.Arrow.dll debe estar en la carpeta del script")
         probar.afirmar(archivo.existe("Apache.Arrow.Scalars.dll"), "Apache.Arrow.Scalars.dll debe estar en la carpeta del script")
-        probar.afirmar(archivo.existe("duckdb.dll"), "la nativa duckdb.dll debe estar en la carpeta del script")
+        probar.afirmar(archivo.existe("duckdb.dll") || archivo.existe("libduckdb.so"), "la nativa oficial (duckdb.dll o libduckdb.so) debe estar en la carpeta del script")
         probar.negar(archivo.existe("Latino.Core.dll"), "Latino.Core.dll NO debe copiarse junto al script")
 
         probar.tipo(duckldb, "diccionario")
