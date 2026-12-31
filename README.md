@@ -1,8 +1,17 @@
 <p align="center">
-  <!-- PLACEHOLDER_BANNER: assets/banner-duckldb.webp -->
+  <img src="assets/banner-DuckLDB.webp" alt="Latino.Plugin.DuckLDB — Motor SQL analítico embebido (DuckDB 2.0.1) para Latino.NET" width="100%">
 </p>
 
 # Latino.Plugin.DuckLDB (`duckldb.dll`)
+
+<p align="center">
+  <a href="https://github.com/FrkL81/Latino.Plugin.DuckLDB/actions/workflows/ci.yml"><img src="https://github.com/FrkL81/Latino.Plugin.DuckLDB/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/FrkL81/Latino.Plugin.DuckLDB/releases/latest"><img src="https://img.shields.io/github/v/release/FrkL81/Latino.Plugin.DuckLDB?label=release" alt="Release"></a>
+  <img alt=".NET 10" src="https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white">
+  <img alt="Latino.NET v1.0.81+" src="https://img.shields.io/badge/Latino.NET-v1.0.81%2B-50FA7B">
+  <img alt="DuckDB 2.0.1" src="https://img.shields.io/badge/DuckDB-2.0.1-FFF000?logo=duckdb&logoColor=black">
+  <img alt="Licencia MIT" src="https://img.shields.io/badge/licencia-MIT-blue">
+</p>
 
 `duckldb.dll` es el plugin OLAP de **Latino.NET**: expone **DuckDB 2.0.1** en proceso
 como un diccionario de **36 funciones** (`duckldb.conectar`, `duckldb.consultar`,
@@ -14,7 +23,7 @@ Completa la tríada de almacenamiento de Latino.NET:
 | Motor | Rol | Lenguaje / formato |
 | --- | --- | --- |
 | **SQLite** (plugin `sqlite`) | OLTP: transacciones, catálogos, aplicación | SQL relacional |
-| **LatinoDB** (plugin `latino`) | NoSQL documental: objetos y colecciones | Documentos JSON |
+| **LatinoDB** (plugin `latinodb`) | NoSQL documental: objetos y colecciones | Documentos JSON |
 | **DuckLDB** (`duckldb.dll`) | **OLAP**: análisis columnar, CSV/Parquet/JSON, agregaciones | SQL analítico (DuckDB) |
 
 Características principales:
