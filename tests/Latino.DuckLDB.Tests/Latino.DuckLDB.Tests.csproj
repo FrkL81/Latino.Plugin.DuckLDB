@@ -9,7 +9,11 @@
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <LatinoCorePath Condition="'$(LatinoCorePath)' == ''">$(MSBuildThisFileDirectory)../../runtime/lib/Latino.Core.dll</LatinoCorePath>
-    <DuckDbNativeDir Condition="'$(DuckDbNativeDir)' == ''">$(MSBuildThisFileDirectory)../../native/win-x64/</DuckDbNativeDir>
+    <!-- Nativa oficial por plataforma: native/<rid>/duckdb.dll (Windows) o libduckdb.so (Linux) -->
+    <DuckDbNativeDir Condition="'$(DuckDbNativeDir)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">$(MSBuildThisFileDirectory)../../native/win-x64</DuckDbNativeDir>
+    <DuckDbNativeDir Condition="'$(DuckDbNativeDir)' == ''">$(MSBuildThisFileDirectory)../../native/linux-x64</DuckDbNativeDir>
+    <DuckDbNativeName Condition="'$(DuckDbNativeName)' == '' And $([MSBuild]::IsOSPlatform('Windows'))">duckdb.dll</DuckDbNativeName>
+    <DuckDbNativeName Condition="'$(DuckDbNativeName)' == ''">libduckdb.so</DuckDbNativeName>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,11 +33,11 @@
     </Reference>
   </ItemGroup>
 
-  <!-- Copia la nativa oficial duckdb.dll (sin renombrar) al output de pruebas -->
+  <!-- Copia la nativa oficial (duckdb.dll / libduckdb.so, sin renombrar) al output de pruebas -->
   <ItemGroup>
-    <None Include="$(DuckDbNativeDir)duckdb.dll" Condition="Exists('$(DuckDbNativeDir)duckdb.dll')">
+    <None Include="$(DuckDbNativeDir)/$(DuckDbNativeName)" Condition="Exists('$(DuckDbNativeDir)/$(DuckDbNativeName)')">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-      <Link>duckdb.dll</Link>
+      <Link>$(DuckDbNativeName)</Link>
       <Visible>false</Visible>
     </None>
   </ItemGroup>

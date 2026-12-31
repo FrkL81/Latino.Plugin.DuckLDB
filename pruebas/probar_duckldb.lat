@@ -20,7 +20,7 @@ probar.suite("duckldb", funcion()
         probar.negar(archivo.existe("Latino.Core.dll"), "Latino.Core.dll NO debe copiarse junto al script")
 
         probar.tipo(duckldb, "diccionario")
-        probar.igual(dic.longitud(duckldb), 29)
+        probar.igual(dic.longitud(duckldb), 36)
         probar.igual(duckldb.version(), "2.0.1")
 
         c = duckldb.creditos()
@@ -625,6 +625,281 @@ probar.suite("duckldb", funcion()
         probar.igual(duckldb.valor(db, "SELECT 42"), 42)
         probar.igual(duckldb.valor(db, "SELECT count(*) FROM range(10)"), 10)
         probar.igual(duckldb.consultarUno(db, "SELECT 'viva' AS estado")["estado"], "viva")
+
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Hito 2: bases adjuntadas y separadas (ATTACH / DETACH)
+    # ------------------------------------------------------------------
+    probar.caso("bases_adjuntar_y_separar", funcion()
+        dir = probar.carpetaTemporal()
+        rutaA = dir .. "/e2e_principal.duckdb"
+        rutaB = dir .. "/e2e_otra.duckdb"
+
+        dbB = duckldb.conectar(rutaB)
+        duckldb.ejecutar(dbB, "CREATE TABLE personas (id INTEGER, nombre VARCHAR)")
+        duckldb.ejecutar(dbB, "INSERT INTO personas VALUES (1, 'Ñandú'), (2, NULL)")
+        probar.igual(duckldb.cerrar(dbB), cierto)
+
+        dbA = duckldb.conectar(rutaA)
+        duckldb.ejecutar(dbA, "CREATE TABLE local (id INTEGER, ciudad VARCHAR)")
+        duckldb.ejecutar(dbA, "INSERT INTO local VALUES (1, 'Lima'), (2, 'Cusco')")
+
+        probar.igual(duckldb.adjuntar(dbA, rutaB, "otra", {"soloLectura": cierto}), cierto)
+        filas = duckldb.consultar(dbA, "SELECT p.id, p.nombre, l.ciudad FROM otra.personas p JOIN local l ON l.id = p.id ORDER BY p.id")
+        probar.igual(lista.longitud(filas), 2)
+        probar.igual(filas[0]["nombre"], "Ñandú")
+        probar.igual(filas[0]["ciudad"], "Lima")
+        probar.nulo(filas[1]["nombre"])
+        probar.igual(filas[1]["ciudad"], "Cusco")
+        probar.error(funcion() duckldb.ejecutar(dbA, "INSERT INTO otra.personas VALUES (3, 'X')") fin, "solo lectura")
+
+        probar.igual(duckldb.separar(dbA, "otra"), cierto)
+        probar.error(funcion() duckldb.consultar(dbA, "SELECT * FROM otra.personas") fin, "Detalle:")
+        probar.error(funcion() duckldb.separar(dbA, "otra") fin, "Detalle:")
+
+        # volver a adjuntar en lectura/escritura y escribir
+        probar.igual(duckldb.adjuntar(dbA, rutaB, "otra"), cierto)
+        duckldb.ejecutar(dbA, "INSERT INTO otra.personas VALUES (3, 'Nuevo')")
+        probar.igual(duckldb.valor(dbA, "SELECT count(*) FROM otra.personas"), 3)
+        probar.error(funcion() duckldb.adjuntar(dbA, rutaB, "otra") fin, "Detalle:")
+        probar.igual(duckldb.separar(dbA, "otra"), cierto)
+
+        # validaciones de alias y opciones
+        probar.error(funcion() duckldb.adjuntar(dbA, rutaB, "mal alias") fin, "'alias' inválido")
+        probar.error(funcion() duckldb.separar(dbA, "mal alias") fin, "'alias' inválido")
+        probar.error(funcion() duckldb.adjuntar(dbA, rutaB, "otra", {"inventada": cierto}) fin, "opción desconocida")
+        probar.error(funcion() duckldb.adjuntar(dbA, rutaB, "otra", {"tipo": "oracle"}) fin, "'tipo' no soportado")
+
+        # :memory: adjuntada
+        probar.igual(duckldb.adjuntar(dbA, ":memory:", "temporal"), cierto)
+        duckldb.ejecutar(dbA, "CREATE TABLE temporal.x (v INTEGER)")
+        duckldb.ejecutar(dbA, "INSERT INTO temporal.x VALUES (7)")
+        probar.igual(duckldb.valor(dbA, "SELECT v FROM temporal.x"), 7)
+        probar.igual(duckldb.separar(dbA, "temporal"), cierto)
+
+        # carpetasPermitidas bloquea rutas fuera
+        permitida = dir .. "/permitida"
+        archivo.crearCarpeta(permitida)
+        dbP = duckldb.conectar(":memory:", {"carpetasPermitidas": [permitida]})
+        probar.error(funcion() duckldb.adjuntar(dbP, rutaB, "otra") fin, "carpetasPermitidas")
+        probar.igual(duckldb.adjuntar(dbP, permitida .. "/adj.duckdb", "adj"), cierto)
+        duckldb.ejecutar(dbP, "CREATE TABLE adj.t (v INTEGER)")
+        duckldb.ejecutar(dbP, "INSERT INTO adj.t VALUES (8)")
+        probar.igual(duckldb.valor(dbP, "SELECT v FROM adj.t"), 8)
+        probar.igual(duckldb.separar(dbP, "adj"), cierto)
+
+        probar.igual(duckldb.cerrar(dbP), cierto)
+        probar.igual(duckldb.cerrar(dbA), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Hito 2: exportarBase e importarBase (ida y vuelta, sobrescritura y seguridad)
+    # ------------------------------------------------------------------
+    probar.caso("bases_exportarBase_e_importarBase", funcion()
+        dir = probar.carpetaTemporal()
+        db = duckldb.conectar(":memory:")
+        duckldb.ejecutar(db, "CREATE TABLE personas (id INTEGER, nombre VARCHAR, monto DECIMAL(10,2))")
+        duckldb.ejecutar(db, "INSERT INTO personas VALUES (1, 'Ñandú', 12.50), (2, NULL, NULL)")
+        duckldb.ejecutar(db, "CREATE TABLE notas (clave VARCHAR, valor DOUBLE)")
+        duckldb.ejecutar(db, "INSERT INTO notas VALUES ('a', 1.5), ('ñ', -2.25)")
+
+        carpeta = dir .. "/respaldo"
+        probar.igual(duckldb.exportarBase(db, carpeta), cierto)
+        probar.afirmar(archivo.existe(carpeta .. "/schema.sql"), "debe existir schema.sql")
+        probar.afirmar(archivo.existe(carpeta .. "/load.sql"), "debe existir load.sql")
+        probar.afirmar(archivo.existe(carpeta .. "/personas.parquet"), "debe existir personas.parquet")
+        probar.afirmar(archivo.existe(carpeta .. "/notas.parquet"), "debe existir notas.parquet")
+        probar.error(funcion() duckldb.exportarBase(db, carpeta) fin, "sobrescribir")
+        probar.igual(duckldb.exportarBase(db, carpeta, {"sobrescribir": cierto}), cierto)
+
+        db2 = duckldb.conectar(":memory:")
+        probar.igual(duckldb.importarBase(db2, carpeta), cierto)
+        probar.igual(duckldb.valor(db2, "SELECT count(*) FROM personas"), 2)
+        probar.igual(duckldb.valor(db2, "SELECT nombre FROM personas WHERE id = 1"), "Ñandú")
+        probar.nulo(duckldb.valor(db2, "SELECT nombre FROM personas WHERE id = 2"))
+        probar.nulo(duckldb.valor(db2, "SELECT monto FROM personas WHERE id = 2"))
+        probar.igual(duckldb.valor(db2, "SELECT clave FROM notas WHERE valor = -2.25"), "ñ")
+        probar.error(funcion() duckldb.importarBase(db2, carpeta) fin, "Detalle:")
+
+        # formato CSV
+        carpetaCsv = dir .. "/respaldo_csv"
+        probar.igual(duckldb.exportarBase(db, carpetaCsv, {"formato": "csv"}), cierto)
+        probar.afirmar(archivo.existe(carpetaCsv .. "/personas.csv"), "debe existir personas.csv")
+        db3 = duckldb.conectar(":memory:")
+        probar.igual(duckldb.importarBase(db3, carpetaCsv), cierto)
+        probar.igual(duckldb.valor(db3, "SELECT nombre FROM personas WHERE id = 1"), "Ñandú")
+        probar.nulo(duckldb.valor(db3, "SELECT nombre FROM personas WHERE id = 2"))
+
+        # carpeta inexistente y archivos faltantes
+        probar.error(funcion() duckldb.importarBase(db3, dir .. "/no_existe") fin, "no existe")
+        incompleta = dir .. "/incompleta"
+        archivo.crearCarpeta(incompleta)
+        probar.error(funcion() duckldb.importarBase(db3, incompleta) fin, "schema.sql")
+
+        # schema.sql con INSTALL -> bloqueado
+        maliciosa = dir .. "/maliciosa"
+        archivo.crearCarpeta(maliciosa)
+        archivo.escribir(maliciosa .. "/schema.sql", "INSTALL httpfs;\nCREATE TABLE x (v INTEGER);\n")
+        archivo.escribir(maliciosa .. "/load.sql", "")
+        probar.error(funcion() duckldb.importarBase(db3, maliciosa) fin, "INSTALL está prohibida")
+
+        # carpetasPermitidas
+        permitida = dir .. "/permitida"
+        archivo.crearCarpeta(permitida)
+        dbP = duckldb.conectar(":memory:", {"carpetasPermitidas": [permitida]})
+        duckldb.ejecutar(dbP, "CREATE TABLE dentro (v INTEGER)")
+        duckldb.ejecutar(dbP, "INSERT INTO dentro VALUES (42)")
+        probar.igual(duckldb.exportarBase(dbP, permitida .. "/base"), cierto)
+        probar.error(funcion() duckldb.exportarBase(dbP, dir .. "/fuera") fin, "carpetasPermitidas")
+        probar.negar(archivo.existe(dir .. "/fuera"))
+        dbP2 = duckldb.conectar(":memory:", {"carpetasPermitidas": [permitida]})
+        probar.igual(duckldb.importarBase(dbP2, permitida .. "/base"), cierto)
+        probar.igual(duckldb.valor(dbP2, "SELECT v FROM dentro"), 42)
+        probar.error(funcion() duckldb.importarBase(dbP2, carpeta) fin, "carpetasPermitidas")
+
+        probar.igual(duckldb.cerrar(dbP2), cierto)
+        probar.igual(duckldb.cerrar(dbP), cierto)
+        probar.igual(duckldb.cerrar(db3), cierto)
+        probar.igual(duckldb.cerrar(db2), cierto)
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Hito 2: extensiones y cargarExtension
+    # ------------------------------------------------------------------
+    probar.caso("extensiones_y_cargarExtension", funcion()
+        db = duckldb.conectar(":memory:")
+        exts = duckldb.extensiones(db)
+        probar.tipo(exts, "lista")
+        probar.afirmar(lista.longitud(exts) >= 3, "debe listar al menos 3 extensiones")
+        nombres = []
+        desde (i = 0; i < lista.longitud(exts); i++)
+            e = exts[i]
+            probar.tipo(e, "diccionario")
+            probar.noNulo(e["nombre"])
+            probar.noNulo(e["instalada"])
+            probar.noNulo(e["cargada"])
+            probar.noNulo(e["descripcion"])
+            probar.noNulo(e["origen"])
+            probar.noNulo(e["rutaInstalacion"])
+            lista.agregar(nombres, e["nombre"])
+            si (e["nombre"] == "parquet")
+                probar.igual(e["instalada"], cierto)
+                probar.igual(e["cargada"], cierto)
+                probar.igual(e["origen"], "STATICALLY_LINKED")
+                probar.igual(e["rutaInstalacion"], "(BUILT-IN)")
+            fin
+        fin
+        probar.contiene(nombres, "parquet")
+        probar.contiene(nombres, "json")
+        probar.contiene(nombres, "icu")
+
+        # incorporadas -> cierto; nombres inválidos -> error
+        probar.igual(duckldb.cargarExtension(db, "parquet"), cierto)
+        probar.igual(duckldb.cargarExtension(db, "JSON"), cierto)
+        probar.error(funcion() duckldb.cargarExtension(db, "../malo") fin, "nombre de extensión inválido")
+        probar.error(funcion() duckldb.cargarExtension(db, "parquet; DROP TABLE x") fin, "nombre de extensión inválido")
+        probar.error(funcion() duckldb.cargarExtension(db, "con espacio") fin, "nombre de extensión inválido")
+
+        # sin binario local y permitirDescargas falso -> error claro
+        probar.error(funcion() duckldb.cargarExtension(db, "httpfs") fin, "no se encontró la extensión local")
+        probar.error(funcion() duckldb.cargarExtension(db, "httpfs") fin, "permitirDescargas")
+        probar.error(funcion() duckldb.cargarExtension(db, "extension_que_no_existe") fin, "no se encontró la extensión local")
+
+        # con carpetasPermitidas tampoco se descarga
+        permitida = probar.carpetaTemporal() .. "/permitida"
+        archivo.crearCarpeta(permitida)
+        dbP = duckldb.conectar(":memory:", {"carpetasPermitidas": [permitida], "permitirDescargas": cierto})
+        probar.igual(duckldb.cargarExtension(dbP, "parquet"), cierto)
+        probar.error(funcion() duckldb.cargarExtension(dbP, "httpfs") fin, "carpetasPermitidas")
+        probar.igual(duckldb.cerrar(dbP), cierto)
+
+        probar.igual(duckldb.cerrar(db), cierto)
+    fin)
+
+    # ------------------------------------------------------------------
+    # Hito 3: registrarFuncion (aridades, tipos, NULL, errores y reentrancia)
+    # ------------------------------------------------------------------
+    probar.caso("udf_registrarFuncion_null_y_reentrancia", funcion()
+        db = duckldb.conectar(":memory:")
+
+        # 0 parámetros
+        probar.igual(duckldb.registrarFuncion(db, "constante", [], "cadena", funcion() ret "k" fin), cierto)
+        probar.igual(duckldb.valor(db, "SELECT constante()"), "k")
+
+        # 1 parámetro cadena; NULL se propaga sin llamar al callback
+        llamadas = []
+        probar.igual(duckldb.registrarFuncion(db, "doble", ["cadena"], "cadena", funcion(s)
+            lista.agregar(llamadas, s)
+            ret s .. s
+        fin), cierto)
+        probar.igual(duckldb.valor(db, "SELECT doble('ab')"), "abab")
+        probar.igual(duckldb.valor(db, "SELECT typeof(doble('ab'))"), "VARCHAR")
+        probar.nulo(duckldb.valor(db, "SELECT doble(NULL)"))
+        probar.igual(lista.longitud(llamadas), 1)
+        filas = duckldb.consultar(db, "SELECT doble(s) AS r FROM (VALUES ('a'), (NULL), ('b')) t(s)")
+        probar.igual(lista.longitud(filas), 3)
+        probar.igual(filas[0]["r"], "aa")
+        probar.nulo(filas[1]["r"])
+        probar.igual(filas[2]["r"], "bb")
+        probar.igual(lista.longitud(llamadas), 3)
+
+        # decimal y logico
+        probar.igual(duckldb.registrarFuncion(db, "mitad", ["decimal"], "decimal", funcion(x) ret x / 2 fin), cierto)
+        probar.igual(duckldb.valor(db, "SELECT mitad(9)"), 4.5)
+        probar.igual(duckldb.valor(db, "SELECT typeof(mitad(9.0))"), "DOUBLE")
+        probar.nulo(duckldb.valor(db, "SELECT mitad(NULL)"))
+        probar.igual(duckldb.registrarFuncion(db, "invertir", ["logico"], "logico", funcion(b) ret !b fin), cierto)
+        probar.igual(duckldb.valor(db, "SELECT invertir(true)"), falso)
+        probar.igual(duckldb.valor(db, "SELECT typeof(invertir(true))"), "BOOLEAN")
+        probar.nulo(duckldb.valor(db, "SELECT invertir(NULL)"))
+
+        # 2, 3 y 4 parámetros
+        probar.igual(duckldb.registrarFuncion(db, "repetir", ["cadena", "decimal"], "cadena", funcion(s, n)
+            ret s .. s .. s
+        fin), cierto)
+        probar.igual(duckldb.valor(db, "SELECT repetir('x', 3)"), "xxx")
+        probar.nulo(duckldb.valor(db, "SELECT repetir(NULL, 3)"))
+        probar.nulo(duckldb.valor(db, "SELECT repetir('x', NULL)"))
+
+        probar.igual(duckldb.registrarFuncion(db, "combo3", ["cadena", "decimal", "logico"], "cadena", funcion(s, n, l)
+            si (l)
+                ret s .. n .. "!"
+            sino
+                ret s .. n .. "?"
+            fin
+        fin), cierto)
+        probar.igual(duckldb.valor(db, "SELECT combo3('a', 2.5, true)"), "a2.5!")
+        probar.nulo(duckldb.valor(db, "SELECT combo3('a', 2.5, NULL)"))
+
+        probar.igual(duckldb.registrarFuncion(db, "combo4", ["cadena", "decimal", "logico", "cadena"], "logico", funcion(a, b, c, d)
+            ret (a == "a") && (b > 0) && c && (d == "z")
+        fin), cierto)
+        probar.igual(duckldb.valor(db, "SELECT combo4('a', 2.5, true, 'z')"), cierto)
+        probar.igual(duckldb.valor(db, "SELECT combo4('a', 2.5, false, 'z')"), falso)
+        probar.nulo(duckldb.valor(db, "SELECT combo4('a', 2.5, true, NULL)"))
+        probar.igual(duckldb.valor(db, "SELECT typeof(combo4('a', 2.5, true, 'z'))"), "BOOLEAN")
+
+        # error de usuario -> error de Latino con el mensaje original
+        probar.igual(duckldb.registrarFuncion(db, "explota", ["cadena"], "cadena", funcion(s)
+            lanzar("boom desde latino: " .. s)
+        fin), cierto)
+        probar.error(funcion() duckldb.valor(db, "SELECT explota('dato')") fin, "boom desde latino: dato")
+
+        # reentrancia en la misma conexión -> error claro y la conexión sigue usable
+        probar.igual(duckldb.registrarFuncion(db, "reentra", ["cadena"], "cadena", funcion(s)
+            ret duckldb.valor(db, "SELECT 1")
+        fin), cierto)
+        probar.error(funcion() duckldb.valor(db, "SELECT reentra('x')") fin, "reentrancia")
+        probar.igual(duckldb.valor(db, "SELECT 1"), 1)
+
+        # validaciones
+        probar.error(funcion() duckldb.registrarFuncion(db, "mal nombre", [], "cadena", funcion() ret "x" fin) fin, "'nombre' inválido")
+        probar.error(funcion() duckldb.registrarFuncion(db, "f", ["entero"], "cadena", funcion() ret "x" fin) fin, "tipo de entrada inválido")
+        probar.error(funcion() duckldb.registrarFuncion(db, "f", [], "entero", funcion() ret "x" fin) fin, "tipo de salida inválido")
+        probar.error(funcion() duckldb.registrarFuncion(db, "f", ["cadena", "cadena", "cadena", "cadena", "cadena"], "cadena", funcion() ret "x" fin) fin, "máximo 4")
 
         probar.igual(duckldb.cerrar(db), cierto)
     fin)

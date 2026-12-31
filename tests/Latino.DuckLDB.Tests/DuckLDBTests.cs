@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using Latino.Core.Runtime;
 using Latino.Core.Types;
@@ -152,6 +153,35 @@ public sealed class DuckLDBTests : IDisposable
 
     private static NativeFunction FuncionInterp(Func<Interpreter, List<LatinoObject>, LatinoObject> cuerpo) =>
         new(cuerpo, -1);
+
+    private static LatinoObject Adjuntar(string db, string ruta, string alias, LatinoDictionary? opciones = null)
+    {
+        var args = new List<LatinoObject> { S(db), S(ruta), S(alias) };
+        if (opciones is not null) args.Add(opciones);
+        return DuckLDBPlugin.Adjuntar(args);
+    }
+
+    private static LatinoObject Separar(string db, string alias) =>
+        DuckLDBPlugin.Separar(new List<LatinoObject> { S(db), S(alias) });
+
+    private static LatinoObject ExportarBase(string db, string carpeta, LatinoDictionary? opciones = null)
+    {
+        var args = new List<LatinoObject> { S(db), S(carpeta) };
+        if (opciones is not null) args.Add(opciones);
+        return DuckLDBPlugin.ExportarBase(args);
+    }
+
+    private static LatinoObject ImportarBase(string db, string carpeta) =>
+        DuckLDBPlugin.ImportarBase(new List<LatinoObject> { S(db), S(carpeta) });
+
+    private static LatinoObject Extensiones(string db) =>
+        DuckLDBPlugin.Extensiones(new List<LatinoObject> { S(db) });
+
+    private static LatinoObject CargarExtension(string db, string nombre) =>
+        DuckLDBPlugin.CargarExtension(new List<LatinoObject> { S(db), S(nombre) });
+
+    private static LatinoObject RegistrarFuncion(string db, string nombre, LatinoObject tiposEntrada, string tipoSalida, LatinoObject funcion) =>
+        DuckLDBPlugin.RegistrarFuncion(null!, new List<LatinoObject> { S(db), S(nombre), tiposEntrada, S(tipoSalida), funcion });
 
     #endregion
 
@@ -408,6 +438,8 @@ public sealed class DuckLDBTests : IDisposable
 
         var exLoad = Assert.Throws<RuntimeError>(() => Ejecutar(db, "LOAD httpfs"));
         Assert.Contains("LOAD está prohibida", exLoad.Message);
+        Assert.Contains("Usa duckldb.cargarExtension()", exLoad.Message);
+        Assert.DoesNotContain("Hito 2", exLoad.Message);
 
         var exConsultar = Assert.Throws<RuntimeError>(() => Consultar(db, "INSTALL httpfs"));
         Assert.Contains("INSTALL está prohibida", exConsultar.Message);
@@ -1338,6 +1370,558 @@ public sealed class DuckLDBTests : IDisposable
         Assert.Contains("opción desconocida", Assert.Throws<RuntimeError>(() => Convertir(S(Path.Combine(_raiz, "a.csv")), Path.Combine(_raiz, "b.parquet"), D(("inventada", N(1))))).Message);
         Assert.Contains("opción desconocida", Assert.Throws<RuntimeError>(() => DuckLDBPlugin.Recorrer(null!, new List<LatinoObject> { S(db), S("SELECT 1"), Funcion(_ => B(true)), LatinoNull.Instance, D(("inventada", N(1))) })).Message);
         Assert.Contains("opción desconocida", Assert.Throws<RuntimeError>(() => Importar(db, "t", S(Path.Combine(_raiz, "x.csv")), D(("inventada", N(1))))).Message);
+    }
+
+    #endregion
+
+    #region Bases y extensiones (6)
+
+    [Fact]
+    public void Adjuntar_y_separar_con_soloLectura_y_consultas_cruzadas()
+    {
+        string rutaA = Path.Combine(_raiz, "principal.duckdb");
+        string rutaB = Path.Combine(_raiz, "otra.duckdb");
+
+        string dbB = Conectar(rutaB);
+        Ejecutar(dbB, "CREATE TABLE personas (id INTEGER, nombre VARCHAR)");
+        Ejecutar(dbB, "INSERT INTO personas VALUES (1, 'Ñandú'), (2, NULL)");
+        Assert.True(Log(Cerrar(dbB)));
+
+        string dbA = Conectar(rutaA);
+        Ejecutar(dbA, "CREATE TABLE local (id INTEGER, ciudad VARCHAR)");
+        Ejecutar(dbA, "INSERT INTO local VALUES (1, 'Lima'), (2, 'Cusco')");
+
+        // Adjuntar en solo lectura y consultar cruzando ambas bases
+        Assert.True(Log(Adjuntar(dbA, rutaB, "otra", D(("soloLectura", B(true))))));
+        var filas = Elems(Consultar(dbA,
+            "SELECT p.id, p.nombre, l.ciudad FROM otra.personas p JOIN local l ON l.id = p.id ORDER BY p.id"));
+        Assert.Equal(2, filas.Count);
+        Assert.Equal("Ñandú", Txt(V(Dic(filas[0]), "nombre")));
+        Assert.Equal("Lima", Txt(V(Dic(filas[0]), "ciudad")));
+        Assert.True(EsNuloLatino(V(Dic(filas[1]), "nombre")));
+        Assert.Equal("Cusco", Txt(V(Dic(filas[1]), "ciudad")));
+        Assert.Equal(2, Num(Valor(dbA, "SELECT count(*) FROM otra.personas")));
+
+        // La base adjuntada en solo lectura rechaza escrituras
+        var exRo = Assert.Throws<RuntimeError>(() => Ejecutar(dbA, "INSERT INTO otra.personas VALUES (3, 'X')"));
+        Assert.Contains("solo lectura", exRo.Message);
+
+        // Separar: la base deja de estar accesible y separar de nuevo falla
+        Assert.True(Log(Separar(dbA, "otra")));
+        var exConsulta = Assert.Throws<RuntimeError>(() => Consultar(dbA, "SELECT * FROM otra.personas"));
+        Assert.Contains("Detalle:", exConsulta.Message);
+        var exSeparar = Assert.Throws<RuntimeError>(() => Separar(dbA, "otra"));
+        Assert.Contains("Detalle:", exSeparar.Message);
+
+        // Volver a adjuntar en lectura/escritura (por defecto) y escribir en la adjuntada
+        Assert.True(Log(Adjuntar(dbA, rutaB, "otra")));
+        Ejecutar(dbA, "INSERT INTO otra.personas VALUES (3, 'Nuevo')");
+        Assert.Equal(3, Num(Valor(dbA, "SELECT count(*) FROM otra.personas")));
+        var exDup = Assert.Throws<RuntimeError>(() => Adjuntar(dbA, rutaB, "otra"));
+        Assert.Contains("Detalle:", exDup.Message);
+        Assert.True(Log(Separar(dbA, "otra")));
+
+        // :memory: como base adjuntada
+        Assert.True(Log(Adjuntar(dbA, ":memory:", "temporal")));
+        Ejecutar(dbA, "CREATE TABLE temporal.x (v INTEGER)");
+        Ejecutar(dbA, "INSERT INTO temporal.x VALUES (7)");
+        Assert.Equal(7, Num(Valor(dbA, "SELECT v FROM temporal.x")));
+        Assert.True(Log(Separar(dbA, "temporal")));
+    }
+
+    [Fact]
+    public void Adjuntar_valida_alias_ruta_opciones_y_conexion_solo_lectura()
+    {
+        string db = Conectar();
+        string ruta = Path.Combine(_raiz, "otra.duckdb");
+
+        foreach (string alias in new[] { "mal alias", "a.b", "a;b", "1alias", "a\"b", "a-b" })
+        {
+            var ex = Assert.Throws<RuntimeError>(() => Adjuntar(db, ruta, alias));
+            Assert.Contains("'alias' inválido", ex.Message);
+        }
+        var exVacio = Assert.Throws<RuntimeError>(() => Adjuntar(db, ruta, "   "));
+        Assert.Contains("no puede estar vacío", exVacio.Message);
+        var exSepAlias = Assert.Throws<RuntimeError>(() => Separar(db, "mal alias"));
+        Assert.Contains("'alias' inválido", exSepAlias.Message);
+
+        var exOp = Assert.Throws<RuntimeError>(() => Adjuntar(db, ruta, "otra", D(("inventada", B(true)))));
+        Assert.Contains("opción desconocida", exOp.Message);
+        var exTipo = Assert.Throws<RuntimeError>(() => Adjuntar(db, ruta, "otra", D(("tipo", S("oracle")))));
+        Assert.Contains("'tipo' no soportado", exTipo.Message);
+        var exNoExiste = Assert.Throws<RuntimeError>(() => Adjuntar(db, Path.Combine(_raiz, "no_existe.duckdb"), "falta", D(("soloLectura", B(true)))));
+        Assert.Contains("no existe", exNoExiste.Message);
+
+        // carpetasPermitidas: bloquea rutas fuera y con '..', permite dentro
+        string permitida = Path.Combine(_raiz, "permitida");
+        Directory.CreateDirectory(permitida);
+        string dbP = Conectar(":memory:", D(("carpetasPermitidas", L(S(permitida)))));
+        var exFuera = Assert.Throws<RuntimeError>(() => Adjuntar(dbP, ruta, "otra"));
+        Assert.Contains("fuera de 'carpetasPermitidas'", exFuera.Message);
+        var exPuntos = Assert.Throws<RuntimeError>(() => Adjuntar(dbP, permitida + "/../otra.duckdb", "otra"));
+        Assert.Contains("'..'", exPuntos.Message);
+        string dentro = Path.Combine(permitida, "adjunta.duckdb");
+        Assert.True(Log(Adjuntar(dbP, dentro, "adjunta", D(("tipo", S("duckdb"))))));
+        Ejecutar(dbP, "CREATE TABLE adjunta.t (v INTEGER)");
+        Ejecutar(dbP, "INSERT INTO adjunta.t VALUES (5)");
+        Assert.Equal(5, Num(Valor(dbP, "SELECT v FROM adjunta.t")));
+        Assert.True(Log(Separar(dbP, "adjunta")));
+
+        // Conexión principal solo lectura: adjuntar fuerza READ_ONLY
+        string rutaRo = Path.Combine(_raiz, "ro.duckdb");
+        string dbCrear = Conectar(rutaRo);
+        Ejecutar(dbCrear, "CREATE TABLE t (v INTEGER)");
+        Ejecutar(dbCrear, "INSERT INTO t VALUES (1)");
+        Assert.True(Log(Cerrar(dbCrear)));
+        string rutaOtra = Path.Combine(_raiz, "otra_rw.duckdb");
+        string dbOtra = Conectar(rutaOtra);
+        Ejecutar(dbOtra, "CREATE TABLE t (v INTEGER)");
+        Ejecutar(dbOtra, "INSERT INTO t VALUES (9)");
+        Assert.True(Log(Cerrar(dbOtra)));
+        string dbRo = Conectar(rutaRo, D(("soloLectura", B(true))));
+        Assert.True(Log(Adjuntar(dbRo, rutaOtra, "adj")));
+        Assert.Equal(9, Num(Valor(dbRo, "SELECT v FROM adj.t")));
+        var exRo = Assert.Throws<RuntimeError>(() => Ejecutar(dbRo, "INSERT INTO adj.t VALUES (10)"));
+        Assert.Contains("solo lectura", exRo.Message);
+        Assert.True(Log(Separar(dbRo, "adj")));
+    }
+
+    [Fact]
+    public void ExportarBase_e_importarBase_ida_y_vuelta()
+    {
+        string db = Conectar();
+        Ejecutar(db, "CREATE TABLE personas (id INTEGER, nombre VARCHAR, monto DECIMAL(10,2))");
+        Ejecutar(db, "INSERT INTO personas VALUES (1, 'Ñandú', 12.50), (2, NULL, NULL)");
+        Ejecutar(db, "CREATE TABLE notas (clave VARCHAR, valor DOUBLE)");
+        Ejecutar(db, "INSERT INTO notas VALUES ('a', 1.5), ('ñ', -2.25)");
+
+        string carpeta = Path.Combine(_raiz, "respaldo");
+        Assert.True(Log(ExportarBase(db, carpeta)));
+        Assert.True(File.Exists(Path.Combine(carpeta, "schema.sql")));
+        Assert.True(File.Exists(Path.Combine(carpeta, "load.sql")));
+        Assert.True(File.Exists(Path.Combine(carpeta, "personas.parquet")));
+        Assert.True(File.Exists(Path.Combine(carpeta, "notas.parquet")));
+        Assert.DoesNotContain(Directory.GetFileSystemEntries(_raiz), e => Path.GetFileName(e).Contains(".tmp-"));
+
+        string db2 = Conectar();
+        Assert.True(Log(ImportarBase(db2, carpeta)));
+        Assert.Equal(2, Num(Valor(db2, "SELECT count(*) FROM personas")));
+        Assert.Equal("Ñandú", Txt(Valor(db2, "SELECT nombre FROM personas WHERE id = 1")));
+        Assert.True(EsNuloLatino(Valor(db2, "SELECT nombre FROM personas WHERE id = 2")));
+        Assert.True(EsNuloLatino(Valor(db2, "SELECT monto FROM personas WHERE id = 2")));
+        Assert.Equal(12.5, Num(Valor(db2, "SELECT monto FROM personas WHERE id = 1")));
+        Assert.Equal("ñ", Txt(Valor(db2, "SELECT clave FROM notas WHERE valor = -2.25")));
+        Assert.Equal(2, Num(Valor(db2, "SELECT count(*) FROM notas")));
+
+        // Importar de nuevo sobre las mismas tablas falla con detalle de DuckDB
+        var exDup = Assert.Throws<RuntimeError>(() => ImportarBase(db2, carpeta));
+        Assert.Contains("Detalle:", exDup.Message);
+
+        // Formato CSV
+        string carpetaCsv = Path.Combine(_raiz, "respaldo_csv");
+        Assert.True(Log(ExportarBase(db, carpetaCsv, D(("formato", S("csv"))))));
+        Assert.True(File.Exists(Path.Combine(carpetaCsv, "personas.csv")));
+        Assert.True(File.Exists(Path.Combine(carpetaCsv, "schema.sql")));
+        Assert.True(File.Exists(Path.Combine(carpetaCsv, "load.sql")));
+        string db3 = Conectar();
+        Assert.True(Log(ImportarBase(db3, carpetaCsv)));
+        Assert.Equal("Ñandú", Txt(Valor(db3, "SELECT nombre FROM personas WHERE id = 1")));
+        Assert.True(EsNuloLatino(Valor(db3, "SELECT nombre FROM personas WHERE id = 2")));
+        Assert.Equal(2, Num(Valor(db3, "SELECT count(*) FROM notas")));
+    }
+
+    [Fact]
+    public void ExportarBase_sobrescritura_y_seguridad()
+    {
+        string db = Conectar();
+        Ejecutar(db, "CREATE TABLE t (v INTEGER)");
+        Ejecutar(db, "INSERT INTO t VALUES (1)");
+
+        string carpeta = Path.Combine(_raiz, "exp");
+        Assert.True(Log(ExportarBase(db, carpeta)));
+        var ex = Assert.Throws<RuntimeError>(() => ExportarBase(db, carpeta));
+        Assert.Contains("ya existe y tiene contenido", ex.Message);
+        Assert.Contains("sobrescribir", ex.Message);
+        Assert.True(Log(ExportarBase(db, carpeta, D(("sobrescribir", B(true))))));
+
+        // El destino es un archivo
+        string archivo = Path.Combine(_raiz, "archivo.txt");
+        File.WriteAllText(archivo, "x");
+        var exArchivo = Assert.Throws<RuntimeError>(() => ExportarBase(db, archivo));
+        Assert.Contains("es un archivo", exArchivo.Message);
+
+        var exOp = Assert.Throws<RuntimeError>(() => ExportarBase(db, Path.Combine(_raiz, "x"), D(("inventada", B(true)))));
+        Assert.Contains("opción desconocida", exOp.Message);
+        var exFmt = Assert.Throws<RuntimeError>(() => ExportarBase(db, Path.Combine(_raiz, "x"), D(("formato", S("json")))));
+        Assert.Contains("'formato' inválido", exFmt.Message);
+
+        // importarBase: carpeta inexistente, sin schema.sql o sin load.sql
+        var exNo = Assert.Throws<RuntimeError>(() => ImportarBase(db, Path.Combine(_raiz, "no_existe")));
+        Assert.Contains("no existe", exNo.Message);
+        string incompleta = Path.Combine(_raiz, "incompleta");
+        Directory.CreateDirectory(incompleta);
+        var exFalta = Assert.Throws<RuntimeError>(() => ImportarBase(db, incompleta));
+        Assert.Contains("schema.sql", exFalta.Message);
+        File.WriteAllText(Path.Combine(incompleta, "schema.sql"), "CREATE TABLE x (v INTEGER);");
+        var exFalta2 = Assert.Throws<RuntimeError>(() => ImportarBase(db, incompleta));
+        Assert.Contains("load.sql", exFalta2.Message);
+
+        // schema.sql con INSTALL -> bloqueado por VerificarSentenciaSegura
+        string maliciosa = Path.Combine(_raiz, "maliciosa");
+        Directory.CreateDirectory(maliciosa);
+        File.WriteAllText(Path.Combine(maliciosa, "schema.sql"), "INSTALL httpfs;\nCREATE TABLE x (v INTEGER);\n");
+        File.WriteAllText(Path.Combine(maliciosa, "load.sql"), "");
+        var exInst = Assert.Throws<RuntimeError>(() => ImportarBase(db, maliciosa));
+        Assert.Contains("INSTALL está prohibida", exInst.Message);
+
+        // load.sql con LOAD -> bloqueado
+        string maliciosa2 = Path.Combine(_raiz, "maliciosa2");
+        Directory.CreateDirectory(maliciosa2);
+        File.WriteAllText(Path.Combine(maliciosa2, "schema.sql"), "CREATE TABLE x (v INTEGER);\n");
+        File.WriteAllText(Path.Combine(maliciosa2, "load.sql"), "LOAD httpfs;\n");
+        var exLoad = Assert.Throws<RuntimeError>(() => ImportarBase(db, maliciosa2));
+        Assert.Contains("LOAD está prohibida", exLoad.Message);
+        Assert.Contains("cargarExtension", exLoad.Message);
+
+        // carpetasPermitidas: exportar e importar dentro funciona; fuera se rechaza
+        string permitida = Path.Combine(_raiz, "permitida");
+        Directory.CreateDirectory(permitida);
+        string dbP = Conectar(":memory:", D(("carpetasPermitidas", L(S(permitida)))));
+        Ejecutar(dbP, "CREATE TABLE dentro (v INTEGER)");
+        Ejecutar(dbP, "INSERT INTO dentro VALUES (42)");
+        string destino = Path.Combine(permitida, "base");
+        Assert.True(Log(ExportarBase(dbP, destino)));
+        var exFuera = Assert.Throws<RuntimeError>(() => ExportarBase(dbP, Path.Combine(_raiz, "fuera")));
+        Assert.Contains("fuera de 'carpetasPermitidas'", exFuera.Message);
+        Assert.False(Directory.Exists(Path.Combine(_raiz, "fuera")));
+
+        string dbP2 = Conectar(":memory:", D(("carpetasPermitidas", L(S(permitida)))));
+        Assert.True(Log(ImportarBase(dbP2, destino)));
+        Assert.Equal(42, Num(Valor(dbP2, "SELECT v FROM dentro")));
+        var exImpFuera = Assert.Throws<RuntimeError>(() => ImportarBase(dbP2, carpeta));
+        Assert.Contains("fuera de 'carpetasPermitidas'", exImpFuera.Message);
+    }
+
+    [Fact]
+    public void Extensiones_lista_parquet_json_icu()
+    {
+        string db = Conectar();
+        var lista = Elems(Extensiones(db));
+        Assert.True(lista.Count >= 3);
+        var porNombre = new Dictionary<string, LatinoDictionary>();
+        foreach (var item in lista)
+        {
+            var d = Dic(item);
+            Assert.Equal(6, d.Pairs.Count);
+            foreach (string clave in new[] { "nombre", "instalada", "cargada", "descripcion", "origen", "rutaInstalacion" })
+                Assert.True(d.Pairs.ContainsKey(new LatinoString(clave)), $"falta la clave '{clave}'");
+            string nombre = Txt(V(d, "nombre"));
+            Assert.False(string.IsNullOrWhiteSpace(nombre));
+            Assert.False(string.IsNullOrWhiteSpace(Txt(V(d, "descripcion"))));
+            Assert.False(string.IsNullOrWhiteSpace(Txt(V(d, "origen"))));
+            porNombre[nombre] = d;
+        }
+
+        foreach (string nombre in new[] { "parquet", "json", "icu" })
+        {
+            Assert.True(porNombre.ContainsKey(nombre), $"debe listarse '{nombre}'");
+            Assert.True(Log(V(porNombre[nombre], "instalada")));
+            Assert.True(Log(V(porNombre[nombre], "cargada")));
+            Assert.Equal("STATICALLY_LINKED", Txt(V(porNombre[nombre], "origen")));
+            Assert.Equal("(BUILT-IN)", Txt(V(porNombre[nombre], "rutaInstalacion")));
+        }
+
+        Assert.True(porNombre.ContainsKey("httpfs"));
+        Assert.False(Log(V(porNombre["httpfs"], "instalada")));
+        Assert.False(Log(V(porNombre["httpfs"], "cargada")));
+        Assert.Equal("NOT_INSTALLED", Txt(V(porNombre["httpfs"], "origen")));
+    }
+
+    [Fact]
+    public void CargarExtension_nombres_y_descargas()
+    {
+        string db = Conectar();
+
+        // Extensiones incorporadas ya cargadas: cierto sin descargar nada
+        Assert.True(Log(CargarExtension(db, "parquet")));
+        Assert.True(Log(CargarExtension(db, "json")));
+        Assert.True(Log(CargarExtension(db, "JSON")));
+
+        foreach (string malo in new[] { "../malo", "parquet; DROP TABLE x", "con espacio", "parquet!", "ñandú", "a/b", "a\\b" })
+        {
+            var ex = Assert.Throws<RuntimeError>(() => CargarExtension(db, malo));
+            Assert.Contains("nombre de extensión inválido", ex.Message);
+        }
+        var exVacio = Assert.Throws<RuntimeError>(() => CargarExtension(db, "   "));
+        Assert.Contains("no puede estar vacío", exVacio.Message);
+
+        // Sin binario local y con permitirDescargas falso: error claro en español
+        var exDesc = Assert.Throws<RuntimeError>(() => CargarExtension(db, "httpfs"));
+        Assert.Contains("no se encontró la extensión local", exDesc.Message);
+        Assert.Contains("permitirDescargas", exDesc.Message);
+        var exInexistente = Assert.Throws<RuntimeError>(() => CargarExtension(db, "extension_que_no_existe"));
+        Assert.Contains("no se encontró la extensión local", exInexistente.Message);
+        Assert.Contains("permitirDescargas", exInexistente.Message);
+
+        // Con carpetasPermitidas tampoco se permite descargar aunque permitirDescargas sea cierto
+        string permitida = Path.Combine(_raiz, "permitida");
+        Directory.CreateDirectory(permitida);
+        string dbP = Conectar(":memory:", D(("carpetasPermitidas", L(S(permitida))), ("permitirDescargas", B(true))));
+        var exCarpetas = Assert.Throws<RuntimeError>(() => CargarExtension(dbP, "httpfs"));
+        Assert.Contains("no se encontró la extensión local", exCarpetas.Message);
+        Assert.Contains("carpetasPermitidas", exCarpetas.Message);
+
+        // La conexión sigue usable
+        Assert.Equal(1, Num(Valor(db, "SELECT 1")));
+    }
+
+    #endregion
+
+    #region UDF en SQL (1)
+
+    [Fact]
+    public void RegistrarFuncion_aridades_y_tipos()
+    {
+        string db = Conectar();
+
+        // 0 parámetros -> cadena
+        int llamadasCero = 0;
+        Assert.True(Log(RegistrarFuncion(db, "constante", L(), "cadena", Funcion(_ =>
+        {
+            llamadasCero++;
+            return S("k" + llamadasCero);
+        }))));
+        Assert.Equal("k1", Txt(Valor(db, "SELECT constante()")));
+        Assert.Equal("k2", Txt(Valor(db, "SELECT constante()")));
+        Assert.Equal("VARCHAR", Txt(Valor(db, "SELECT typeof(constante())")));
+
+        // 1 parámetro cadena -> cadena; NULL se propaga sin llamar al callback
+        int llamadasUno = 0;
+        Assert.True(Log(RegistrarFuncion(db, "doble", L(S("cadena")), "cadena", Funcion(args =>
+        {
+            llamadasUno++;
+            Assert.IsType<LatinoString>(args[0]);
+            string s = ((LatinoString)args[0]).Value;
+            return S(s + s);
+        }))));
+        Assert.Equal("abab", Txt(Valor(db, "SELECT doble('ab')")));
+        Assert.Equal("VARCHAR", Txt(Valor(db, "SELECT typeof(doble('ab'))")));
+        llamadasUno = 0;
+        Assert.True(EsNuloLatino(Valor(db, "SELECT doble(NULL)")));
+        Assert.Equal(0, llamadasUno);
+        var filas = Elems(Consultar(db, "SELECT doble(s) AS r FROM (VALUES ('a'), (NULL), ('b')) t(s)"));
+        Assert.Equal(3, filas.Count);
+        Assert.Equal("aa", Txt(V(Dic(filas[0]), "r")));
+        Assert.True(EsNuloLatino(V(Dic(filas[1]), "r")));
+        Assert.Equal("bb", Txt(V(Dic(filas[2]), "r")));
+        Assert.Equal(2, llamadasUno);
+
+        // 1 parámetro decimal -> decimal
+        Assert.True(Log(RegistrarFuncion(db, "mitad", L(S("decimal")), "decimal", Funcion(args =>
+        {
+            Assert.IsType<LatinoNumber>(args[0]);
+            return N(((LatinoNumber)args[0]).Value / 2.0);
+        }))));
+        Assert.Equal(4.5, Num(Valor(db, "SELECT mitad(9)")));
+        Assert.Equal("DOUBLE", Txt(Valor(db, "SELECT typeof(mitad(9.0))")));
+        Assert.True(EsNuloLatino(Valor(db, "SELECT mitad(NULL)")));
+
+        // 1 parámetro logico -> logico
+        Assert.True(Log(RegistrarFuncion(db, "invertir", L(S("logico")), "logico", Funcion(args =>
+        {
+            Assert.IsType<LatinoBoolean>(args[0]);
+            return B(!((LatinoBoolean)args[0]).Value);
+        }))));
+        Assert.False(Log(Valor(db, "SELECT invertir(true)")));
+        Assert.True(Log(Valor(db, "SELECT invertir(false)")));
+        Assert.Equal("BOOLEAN", Txt(Valor(db, "SELECT typeof(invertir(true))")));
+        Assert.True(EsNuloLatino(Valor(db, "SELECT invertir(NULL)")));
+
+        // 2 parámetros (cadena, decimal) -> cadena
+        int llamadasDos = 0;
+        Assert.True(Log(RegistrarFuncion(db, "repetir", L(S("cadena"), S("decimal")), "cadena", Funcion(args =>
+        {
+            llamadasDos++;
+            Assert.IsType<LatinoString>(args[0]);
+            Assert.IsType<LatinoNumber>(args[1]);
+            return S(string.Concat(Enumerable.Repeat(((LatinoString)args[0]).Value, (int)((LatinoNumber)args[1]).Value)));
+        }))));
+        Assert.Equal("xxx", Txt(Valor(db, "SELECT repetir('x', 3)")));
+        Assert.Equal(1, llamadasDos);
+        Assert.True(EsNuloLatino(Valor(db, "SELECT repetir(NULL, 3)")));
+        Assert.True(EsNuloLatino(Valor(db, "SELECT repetir('x', NULL)")));
+        Assert.Equal(1, llamadasDos);
+
+        // 3 parámetros (cadena, decimal, logico) -> cadena
+        Assert.True(Log(RegistrarFuncion(db, "combo3", L(S("cadena"), S("decimal"), S("logico")), "cadena", Funcion(args =>
+        {
+            Assert.IsType<LatinoBoolean>(args[2]);
+            return S(((LatinoString)args[0]).Value + ((LatinoNumber)args[1]).Value + (((LatinoBoolean)args[2]).Value ? "!" : "?"));
+        }))));
+        Assert.Equal("a2.5!", Txt(Valor(db, "SELECT combo3('a', 2.5, true)")));
+        Assert.True(EsNuloLatino(Valor(db, "SELECT combo3('a', 2.5, NULL)")));
+
+        // 4 parámetros (cadena, decimal, logico, cadena) -> logico
+        Assert.True(Log(RegistrarFuncion(db, "combo4", L(S("cadena"), S("decimal"), S("logico"), S("cadena")), "logico", Funcion(args =>
+        {
+            Assert.Equal(4, args.Count);
+            return B(((LatinoString)args[0]).Value.Length + ((LatinoNumber)args[1]).Value > 0
+                && ((LatinoBoolean)args[2]).Value && ((LatinoString)args[3]).Value == "z");
+        }))));
+        Assert.True(Log(Valor(db, "SELECT combo4('a', 2.5, true, 'z')")));
+        Assert.False(Log(Valor(db, "SELECT combo4('a', 2.5, false, 'z')")));
+        Assert.True(EsNuloLatino(Valor(db, "SELECT combo4('a', 2.5, true, NULL)")));
+        Assert.Equal("BOOLEAN", Txt(Valor(db, "SELECT typeof(combo4('a', 2.5, true, 'z'))")));
+
+        // Re-registrar el mismo nombre reemplaza la implementación
+        Assert.True(Log(RegistrarFuncion(db, "doble", L(S("cadena")), "cadena", Funcion(_ => S("nuevo")))));
+        Assert.Equal("nuevo", Txt(Valor(db, "SELECT doble('ab')")));
+    }
+
+    [Fact]
+    public void RegistrarFuncion_errores_y_validaciones()
+    {
+        string db = Conectar();
+
+        var exAridad = Assert.Throws<RuntimeError>(() =>
+            DuckLDBPlugin.RegistrarFuncion(null!, new List<LatinoObject> { S(db), S("f"), L(), S("cadena") }));
+        Assert.Contains("acepta exactamente 5", exAridad.Message);
+
+        foreach (string malo in new[] { "mal nombre", "1funcion", "a-b", "a;b", "función" })
+        {
+            var ex = Assert.Throws<RuntimeError>(() => RegistrarFuncion(db, malo, L(), "cadena", Funcion(_ => S("x"))));
+            Assert.Contains("'nombre' inválido", ex.Message);
+        }
+        var exVacio = Assert.Throws<RuntimeError>(() => RegistrarFuncion(db, " ", L(), "cadena", Funcion(_ => S("x"))));
+        Assert.Contains("no puede estar vacío", exVacio.Message);
+
+        var exNoLista = Assert.Throws<RuntimeError>(() => RegistrarFuncion(db, "f", S("cadena"), "cadena", Funcion(_ => S("x"))));
+        Assert.Contains("'tiposEntrada' debe ser lista", exNoLista.Message);
+
+        var exMax = Assert.Throws<RuntimeError>(() =>
+            RegistrarFuncion(db, "f", L(S("cadena"), S("cadena"), S("cadena"), S("cadena"), S("cadena")), "cadena", Funcion(_ => S("x"))));
+        Assert.Contains("máximo 4", exMax.Message);
+
+        var exTipoEntrada = Assert.Throws<RuntimeError>(() => RegistrarFuncion(db, "f", L(S("entero")), "cadena", Funcion(_ => S("x"))));
+        Assert.Contains("tipo de entrada inválido", exTipoEntrada.Message);
+        Assert.Contains("cadena, decimal, logico", exTipoEntrada.Message);
+        var exTipoEntradaElem = Assert.Throws<RuntimeError>(() => RegistrarFuncion(db, "f", L(N(1)), "cadena", Funcion(_ => S("x"))));
+        Assert.Contains("tipo de entrada inválido", exTipoEntradaElem.Message);
+
+        var exTipoSalida = Assert.Throws<RuntimeError>(() => RegistrarFuncion(db, "f", L(), "entero", Funcion(_ => S("x"))));
+        Assert.Contains("tipo de salida inválido", exTipoSalida.Message);
+
+        var exFuncion = Assert.Throws<RuntimeError>(() => RegistrarFuncion(db, "f", L(), "cadena", S("no-callable")));
+        Assert.Contains("'funcion' debe ser funcion", exFuncion.Message);
+
+        // Los tipos se normalizan (mayúsculas y tildes)
+        Assert.True(Log(RegistrarFuncion(db, "normalizada", L(S("Cadena"), S("Lógico"), S("DECIMAL")), "Lógico", Funcion(_ => B(true)))));
+        Assert.True(Log(Valor(db, "SELECT normalizada('a', true, 1.5)")));
+
+        // Error de usuario -> RuntimeError con el mensaje original
+        Assert.True(Log(RegistrarFuncion(db, "explota", L(S("cadena")), "cadena", Funcion(args =>
+        {
+            throw new RuntimeError(null!, "boom desde latino: " + ((LatinoString)args[0]).Value);
+        }))));
+        var exBoom = Assert.Throws<RuntimeError>(() => Valor(db, "SELECT explota('dato')"));
+        Assert.Contains("La función registrada 'explota' falló", exBoom.Message);
+        Assert.Contains("boom desde latino: dato", exBoom.Message);
+
+        // Retorno de tipo equivocado -> RuntimeError claro
+        Assert.True(Log(RegistrarFuncion(db, "malTipo", L(), "decimal", Funcion(_ => S("no-es-numero")))));
+        var exTipo = Assert.Throws<RuntimeError>(() => Valor(db, "SELECT malTipo()"));
+        Assert.Contains("debe devolver decimal", exTipo.Message);
+        Assert.Contains("se recibió cadena", exTipo.Message);
+
+        // Devolver nulo de Latino -> SQL NULL
+        Assert.True(Log(RegistrarFuncion(db, "devuelveNulo", L(S("cadena")), "decimal", Funcion(_ => LatinoNull.Instance))));
+        Assert.True(EsNuloLatino(Valor(db, "SELECT devuelveNulo('x')")));
+
+        // Tras los errores la conexión sigue usable y se pueden registrar más funciones
+        Assert.Equal(1, Num(Valor(db, "SELECT 1")));
+        Assert.True(Log(RegistrarFuncion(db, "despues", L(), "cadena", Funcion(_ => S("ok")))));
+        Assert.Equal("ok", Txt(Valor(db, "SELECT despues()")));
+    }
+
+    [Fact]
+    public void RegistrarFuncion_reentrancia()
+    {
+        string db = Conectar();
+
+        Assert.True(Log(RegistrarFuncion(db, "reentra", L(S("cadena")), "cadena", Funcion(_ =>
+            DuckLDBPlugin.Valor(new List<LatinoObject> { S(db), S("SELECT 1") })))));
+        var ex = Assert.Throws<RuntimeError>(() => Valor(db, "SELECT reentra('x')"));
+        Assert.Contains("La función registrada 'reentra' falló", ex.Message);
+        Assert.Contains("reentrancia", ex.Message);
+
+        // La conexión sigue usable y no quedó bloqueada
+        Assert.Equal(1, Num(Valor(db, "SELECT 1")));
+        var info = Dic(DuckLDBPlugin.Info(new List<LatinoObject> { S(db) }));
+        Assert.False(Log(V(info, "enTransaccion")));
+
+        // Cerrar la conexión desde dentro de la UDF también se rechaza sin cerrarla
+        Assert.True(Log(RegistrarFuncion(db, "reentraCerrar", L(), "logico", Funcion(_ =>
+        {
+            DuckLDBPlugin.Cerrar(new List<LatinoObject> { S(db) });
+            return B(true);
+        }))));
+        var exCerrar = Assert.Throws<RuntimeError>(() => Valor(db, "SELECT reentraCerrar()"));
+        Assert.Contains("reentrancia", exCerrar.Message);
+        Assert.Equal(1, Num(Valor(db, "SELECT 1")));
+
+        // Operar sobre otra conexión desde la UDF sí está permitido
+        string otra = Conectar();
+        Assert.True(Log(RegistrarFuncion(db, "otraConexion", L(), "decimal", Funcion(_ =>
+            DuckLDBPlugin.Valor(new List<LatinoObject> { S(otra), S("SELECT 5") })))));
+        Assert.Equal(5, Num(Valor(db, "SELECT otraConexion()")));
+
+        // Tras las UDF fallidas, las operaciones normales siguen funcionando
+        Assert.True(Log(RegistrarFuncion(db, "normal", L(S("cadena")), "cadena", Funcion(args => args[0]))));
+        Assert.Equal("eco", Txt(Valor(db, "SELECT normal('eco')")));
+        Assert.Equal(2, Num(Valor(db, "SELECT count(*) FROM (VALUES (1), (2)) t(v)")));
+    }
+
+    [Fact]
+    public void Reflexion_36_funciones_camelCase_con_metadatos_completos()
+    {
+        var metodos = typeof(DuckLDBPlugin)
+            .GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Select(m => (Metodo: m, Atributo: m.GetCustomAttribute<LatinoExtensionAttribute>()))
+            .Where(x => x.Atributo is not null)
+            .ToList();
+
+        Assert.Equal(36, metodos.Count);
+        Assert.Equal(36, metodos.Select(x => x.Atributo!.FunctionName).Distinct(StringComparer.Ordinal).Count());
+
+        string[] retornosValidos = { "cadena", "decimal", "logico", "lista", "diccionario", "cualquiera", "nulo" };
+        foreach (var (metodo, atributo) in metodos)
+        {
+            string nombre = atributo!.FunctionName;
+            Assert.StartsWith("duckldb.", nombre);
+            string corto = nombre["duckldb.".Length..];
+            Assert.Matches("^[a-z][a-zA-Z0-9]*$", corto);
+            Assert.Equal("duckldb." + char.ToLowerInvariant(metodo.Name[0]) + metodo.Name[1..], nombre);
+            Assert.NotNull(atributo.Args);
+            Assert.False(string.IsNullOrWhiteSpace(atributo.Help));
+            var tokens = atributo.Returns.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            Assert.NotEmpty(tokens);
+            Assert.All(tokens, t => Assert.Contains(t, retornosValidos));
+            Assert.Equal(typeof(LatinoObject), metodo.ReturnType);
+            Assert.True(metodo.IsPublic && metodo.IsStatic);
+        }
+
+        var esperadas = new[]
+        {
+            "conectar", "cerrar", "info", "version", "checkpoint", "creditos",
+            "ejecutar", "consultar", "consultarUno", "valor", "consultarColumnas", "recorrer", "transaccion",
+            "explicar", "describir", "resumir",
+            "crearTabla", "insertar", "insertarVarios", "tablas", "columnas", "existeTabla",
+            "leerCsv", "leerParquet", "leerJson", "importar", "exportar", "convertir", "infoParquet",
+            "adjuntar", "separar", "exportarBase", "importarBase", "extensiones", "cargarExtension", "registrarFuncion"
+        };
+        var reales = metodos.Select(x => x.Atributo!.FunctionName["duckldb.".Length..])
+            .OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        Assert.Equal(esperadas.OrderBy(x => x, StringComparer.Ordinal).ToArray(), reales);
     }
 
     #endregion
